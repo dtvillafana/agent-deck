@@ -52,6 +52,22 @@ Remote configuration is stored under `[remotes]` in `$XDG_CONFIG_HOME/agent-deck
 
 Pressing `n` on a remote group or session opens the full new-session dialog in **remote mode**: path suggestions come from the remote host, the remote session's group is pre-filled, and the create routes over SSH with your chosen tool — sessions are never accidentally created on localhost.
 
+### Moving a session between local and a remote
+
+`Shift+M` opens the move menu. On a local session it offers the local groups and `Move to remote: <name>` for every attached remote; on a remote session it offers that remote's groups and `Move to this machine (local)`. Selecting a cross-host destination probes the source first: when it is mid-turn or running a foreground command in its shell, a confirmation asks whether to cancel that turn or command before moving. Declining leaves both hosts unchanged. The menu resolves the session that opened it even if the list cursor moves while the menu is open.
+
+The destination is preflighted before the source is stopped: it must be reachable, support the transfer commands, already have the project directory, not already hold that session id, and accept the conversation files within its size and count limits. A cross-host move then stops the source, exports its inert metadata and conversation files over SSH, imports them on the destination, and removes the source row only after the destination confirms the import. The moved session is **not started automatically**; review it and start it when ready. Claude (`projects/<key>/<session>.jsonl` and its subagent files), Codex rollouts, Gemini chats, Pi session files and OpenCode storage trees travel with the session; other tools move metadata and report a warning. The importer trusts only locally configured tool definitions: the destination rebuilds the command and wrapper from its own tool allow-list and local config, drops conductor/parent/channel/plugin/routing fields, confines conversation files to locally resolved tool directories, refuses symlinks and existing files, and never accepts bundle paths for later deletion. Moves are idempotent by transfer id, so an ambiguous SSH response is checked on the destination before the source is removed. Remote cleanup refuses a session that restarted in the meantime.
+
+The project path must already exist as a directory on the destination host (and both hosts need an agent-deck that supports the move; update an older remote with `agent-deck remote update <name>`). If the move fails after stopping the source, the source row stays on its original host as stopped so you can retry or restart it.
+
+The same operations are available from the CLI:
+
+```bash
+agent-deck session move my-session --to-remote lab
+agent-deck session move my-session --from-remote lab
+agent-deck session move my-session --from-remote lab --force  # also confirms cancelling a busy turn/shell command
+```
+
 ## Web Mode
 
 Open the left menu + browser terminal UI:

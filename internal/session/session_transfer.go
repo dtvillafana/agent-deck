@@ -1,0 +1,2039 @@
+package session
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mattn/go-runewidth"
+
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
+)
+
+// SessionTransferBundleVersion is the only bundle format this build writes
+// or accepts. Both hosts run the same binary in normal use; an older host
+// answers the transfer subcommand with an unknown-command error.
+const SessionTransferBundleVersion = 1
+
+// MaxSessionTransferBundleBytes bounds the encoded JSON bundle a remote may
+// send back to this machine. The compressed artifacts inside it are separately
+// bounded by the decompressed limits below.
+const MaxSessionTransferBundleBytes int64 = 1 << 30
+
+const (
+	defaultMaxTransferArtifactBytes      int64 = 512 << 20
+	defaultMaxTransferTotalArtifactBytes int64 = 512 << 20
+	defaultMaxTransferArtifactCount            = 5000
+)
+
+// These are variables rather than constants so tests can shrink the limits
+// instead of allocating hundreds of megabytes. Production code never mutates
+// them.
+var (
+	maxTransferBundleBytes        = MaxSessionTransferBundleBytes
+	maxTransferArtifactBytes      = defaultMaxTransferArtifactBytes
+	maxTransferTotalArtifactBytes = defaultMaxTransferTotalArtifactBytes
+	maxTransferArtifactCount      = defaultMaxTransferArtifactCount
+)
+
+type transferArtifactLimitsSnapshot struct {
+	MaxArtifacts          int
+	MaxArtifactBytes      int64
+	MaxTotalArtifactBytes int64
+}
+
+func currentTransferArtifactLimits() transferArtifactLimitsSnapshot {
+	return transferArtifactLimitsSnapshot{
+		MaxArtifacts:          maxTransferArtifactCount,
+		MaxArtifactBytes:      maxTransferArtifactBytes,
+		MaxTotalArtifactBytes: maxTransferTotalArtifactBytes,
+	}
+}
+
+// SessionTransferBundle is the portable session payload moved between a local
+// deck and a registered remote deck. The row carries only inert metadata; the
+// importer rebuilds the executable session fields from its own local tool
+// configuration instead of trusting Command, Wrapper or routing fields from
+// the bundle.
+type SessionTransferBundle struct {
+	Version     int                       `json:"version"`
+	TransferID  string                    `json:"transfer_id"`
+	Session     *InstanceData             `json:"session"`
+	Group       *GroupData                `json:"group,omitempty"`
+	WasRunning  bool                      `json:"was_running,omitempty"`
+	Artifacts   []SessionTransferArtifact `json:"artifacts,omitempty"`
+	Warnings    []string                  `json:"warnings,omitempty"`
+	PiSessionID string                    `json:"pi_session_id,omitempty"`
+}
+
+// SessionTransferArtifact is one conversation file. Kind names the owner's
+// storage layout, Path is relative to that layout's root, and Gzip holds the
+// file bytes compressed so large JSONL transcripts stay manageable.
+type SessionTransferArtifact struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+	Mode uint32 `json:"mode,omitempty"`
+	Gzip []byte `json:"gzip"`
+}
+
+// SessionTransferPreflight is the metadata a destination validates before the
+// source is stopped: the destination checks its local tool allow-list, project
+// path, transfer-id collision and artifact limits without mutating anything.
+type SessionTransferPreflight struct {
+	TransferID       string `json:"transfer_id"`
+	SessionID        string `json:"session_id"`
+	Title            string `json:"title"`
+	ProjectPath      string `json:"project_path"`
+	GroupPath        string `json:"group_path,omitempty"`
+	Tool             string `json:"tool"`
+	ArtifactCount    int    `json:"artifact_count,omitempty"`
+	ArtifactBytes    int64  `json:"artifact_bytes,omitempty"`
+	ArtifactMaxBytes int64  `json:"artifact_max_bytes,omitempty"`
+}
+
+// SessionTransferPreflightResult reports whether the destination can accept
+// the move and the limits the source must respect.
+type SessionTransferPreflightResult struct {
+	Ready                 bool  `json:"ready"`
+	AlreadyImported       bool  `json:"already_imported,omitempty"`
+	MaxArtifacts          int   `json:"max_artifacts"`
+	MaxArtifactBytes      int64 `json:"max_artifact_bytes"`
+	MaxTotalArtifactBytes int64 `json:"max_total_artifact_bytes"`
+}
+
+// SessionTransferStatusResult answers an import-status query by transfer id
+// and destination session id. It is used after an ambiguous import response.
+type SessionTransferStatusResult struct {
+	Found      bool   `json:"found"`
+	ID         string `json:"id,omitempty"`
+	Title      string `json:"title,omitempty"`
+	TransferID string `json:"transfer_id,omitempty"`
+}
+
+// SessionTransferInfo is the preflight answer for a move: whether the source
+// has a live process and whether it is in the middle of a turn or a shell
+// command that moving would cancel.
+type SessionTransferInfo struct {
+	ID               string `json:"id"`
+	Title            string `json:"title"`
+	Tool             string `json:"tool"`
+	Status           string `json:"status"`
+	ProjectPath      string `json:"project_path,omitempty"`
+	GroupPath        string `json:"group_path,omitempty"`
+	Running          bool   `json:"running"`
+	Busy             bool   `json:"busy"`
+	Activity         string `json:"activity,omitempty"` // "turn" or "shell"
+	ArtifactCount    int    `json:"artifact_count,omitempty"`
+	ArtifactBytes    int64  `json:"artifact_bytes,omitempty"`
+	ArtifactMaxBytes int64  `json:"artifact_max_bytes,omitempty"`
+}
+
+// SessionTransferOptions controls a cross-host move.
+type SessionTransferOptions struct {
+	// CancelBusy is the caller's confirmation that an active turn or shell
+	// command may be interrupted so the session can move. Without it a busy
+	// source returns TransferBusyError and nothing is stopped.
+	CancelBusy bool
+}
+
+// TransferExportOptions controls the remote export subcommand.
+type TransferExportOptions struct {
+	TransferID string
+	ExpectedID string
+	Stop       bool
+	CancelBusy bool
+}
+
+// SessionTransferResult reports a completed move. From and To are "local" or
+// "remote:<name>". Started is always false: the destination session is never
+// started automatically.
+type SessionTransferResult struct {
+	Success         bool     `json:"success"`
+	ID              string   `json:"id"`
+	Title           string   `json:"title"`
+	TransferID      string   `json:"transfer_id,omitempty"`
+	AlreadyImported bool     `json:"already_imported,omitempty"`
+	From            string   `json:"from,omitempty"`
+	To              string   `json:"to,omitempty"`
+	Started         bool     `json:"started"`
+	WasRunning      bool     `json:"was_running,omitempty"`
+	Artifacts       int      `json:"artifacts"`
+	Warnings        []string `json:"warnings,omitempty"`
+}
+
+// ErrTransferBusy is the sentinel wrapped by TransferBusyError.
+var ErrTransferBusy = errors.New("session has an active turn or shell command")
+
+// TransferBusyError carries the source activity so a caller can show a
+// specific confirmation before cancelling it.
+type TransferBusyError struct {
+	Info SessionTransferInfo
+}
+
+func (e *TransferBusyError) Error() string {
+	if e == nil {
+		return ErrTransferBusy.Error()
+	}
+	if e.Info.Activity == "shell" {
+		return fmt.Sprintf("session %q is running a shell command", e.Info.Title)
+	}
+	return fmt.Sprintf("session %q is mid-turn", e.Info.Title)
+}
+
+func (e *TransferBusyError) Unwrap() error { return ErrTransferBusy }
+
+var transferInterruptSettle = 150 * time.Millisecond
+
+// newSessionTransferRunner builds the SSH runner for a cross-host move. Tests
+// swap it for a fake runner so the orchestration runs without SSH.
+var newSessionTransferRunner = func(name string, rc RemoteConfig) *SSHRunner {
+	return NewSSHRunner(name, rc)
+}
+
+// NewSessionTransferID returns a fresh idempotency key for one move attempt.
+func NewSessionTransferID() string {
+	return fmt.Sprintf("transfer-%d-%s", time.Now().UnixNano(), randomString(16))
+}
+
+// ReadTransferIDFromToolData extracts the transfer-id extras key from a row's
+// tool_data blob. Returns "" when absent or malformed.
+func ReadTransferIDFromToolData(td json.RawMessage) string {
+	if len(td) == 0 {
+		return ""
+	}
+	var blob struct {
+		TransferID string `json:"transfer_id"`
+	}
+	if json.Unmarshal(td, &blob) != nil {
+		return ""
+	}
+	return strings.TrimSpace(blob.TransferID)
+}
+
+func validateTransferID(id string) error {
+	if !ValidRemoteSessionID(id) || len(id) < 9 {
+		return fmt.Errorf("invalid transfer id %q", id)
+	}
+	return nil
+}
+
+// ValidateSessionTransferID checks a caller-supplied transfer id.
+func ValidateSessionTransferID(id string) error { return validateTransferID(id) }
+
+// ProbeTransferInfo reports the source's live-process and busy state for a
+// cross-host move without writing status or activity back to the database.
+func ProbeTransferInfo(inst *Instance) SessionTransferInfo {
+	info := SessionTransferInfo{}
+	if inst == nil {
+		return info
+	}
+	info.ID = inst.ID
+	info.Title = inst.GetTitleThreadSafe()
+	info.Tool = inst.GetToolThreadSafe()
+	info.ProjectPath = inst.ProjectPath
+	info.GroupPath = inst.GroupPath
+	info.Status = string(inst.GetStatusThreadSafe())
+
+	if ts := inst.GetTmuxSession(); ts != nil && ts.Exists() && !ts.AllPanesDead() {
+		info.Running = true
+	}
+	if candidates, _, err := collectSessionTransferArtifactCandidates(inst, nil); err == nil {
+		info.ArtifactCount, info.ArtifactBytes = transferCandidateStats(candidates)
+		info.ArtifactMaxBytes = transferCandidateMaxSize(candidates)
+	}
+	if !info.Running {
+		return info
+	}
+	if strings.EqualFold(info.Tool, "shell") {
+		if shellCommandRunningForTransfer(inst) {
+			info.Busy = true
+			info.Activity = "shell"
+		}
+		return info
+	}
+	hookStatus, fresh := transferHookStatus(inst)
+	status := inst.GetStatusThreadSafe()
+	if status == StatusRunning || status == StatusStarting ||
+		(fresh && (hookStatus == "running" || hookStatus == "starting")) {
+		info.Busy = true
+		info.Activity = "turn"
+	}
+	return info
+}
+
+// transferHookStatus reads the on-disk hook status without applying it to the
+// instance (UpdateHookStatus persists activity evidence).
+func transferHookStatus(inst *Instance) (status string, fresh bool) {
+	if inst == nil {
+		return "", false
+	}
+	hs := readHookStatusFile(inst.ID)
+	if hs == nil {
+		return "", false
+	}
+	fresh = !hs.UpdatedAt.IsZero() &&
+		time.Since(hs.UpdatedAt) < hookFastPathFreshnessForTool(inst.Tool, hs.Status)
+	return hs.Status, fresh
+}
+
+func shellCommandRunningForTransfer(inst *Instance) bool {
+	ts := inst.GetTmuxSession()
+	if ts != nil {
+		if command, dead, err := ts.PrimaryPaneCommand(); err == nil {
+			command = strings.TrimSpace(command)
+			if !dead && command != "" && !isShellBinary(command) {
+				return true
+			}
+			if !dead && command != "" && isShellBinary(command) {
+				return false
+			}
+		}
+		if info, ok := tmux.GetCachedPaneInfo(ts.TmuxName()); ok && !info.Dead {
+			command := strings.TrimSpace(info.CurrentCommand)
+			if command != "" && !isShellBinary(command) {
+				return true
+			}
+		}
+	}
+	return inst.GetStatusThreadSafe() == StatusRunning
+}
+
+// ProbeLocalSessionTransfer loads one local session and probes it for a move.
+func ProbeLocalSessionTransfer(profile, sessionID string) (SessionTransferInfo, error) {
+	storage, err := NewStorageWithProfile(profile)
+	if err != nil {
+		return SessionTransferInfo{}, fmt.Errorf("open session storage: %w", err)
+	}
+	defer storage.Close()
+	instances, _, err := storage.LoadWithGroups()
+	if err != nil {
+		return SessionTransferInfo{}, fmt.Errorf("load sessions: %w", err)
+	}
+	inst := findTransferInstance(instances, sessionID)
+	if inst == nil {
+		return SessionTransferInfo{}, fmt.Errorf("session %q not found", sessionID)
+	}
+	return ProbeTransferInfo(inst), nil
+}
+
+func findTransferInstance(instances []*Instance, sessionID string) *Instance {
+	for _, inst := range instances {
+		if inst != nil && inst.ID == sessionID {
+			return inst
+		}
+	}
+	return nil
+}
+
+// StopSessionForTransfer stops a running source after the caller accepted
+// cancelling an active turn or shell command. It interrupts the pane first
+// when busy so the harness can flush its transcript, then kills the tmux
+// session and verifies the stopped status was persisted.
+func StopSessionForTransfer(storage *Storage, inst *Instance, info SessionTransferInfo) error {
+	if inst == nil || !info.Running {
+		return nil
+	}
+	if info.Busy {
+		if ts := inst.GetTmuxSession(); ts != nil {
+			key := "Escape"
+			if info.Activity == "shell" {
+				key = "C-c"
+			}
+			_ = ts.SendNamedKeyToPrimaryWindow(key)
+		}
+		if transferInterruptSettle > 0 {
+			time.Sleep(transferInterruptSettle)
+		}
+	}
+	inst.SyncSessionIDsFromTmux()
+	pre := BeforeStopKill(storage, inst.ID)
+	if err := inst.KillAndWait(); err != nil {
+		return fmt.Errorf("stopping source session %q: %w", inst.Title, err)
+	}
+	WriteStoppedAfterKill(storage, inst, pre)
+	inst.SetStatusThreadSafe(StatusStopped)
+	if storage != nil && storage.GetDB() != nil {
+		row, err := storage.GetDB().LoadInstanceByID(inst.ID)
+		if err != nil {
+			return fmt.Errorf("stopping source session %q: verify stopped status: %w", inst.Title, err)
+		}
+		if row == nil {
+			return fmt.Errorf("stopping source session %q: session row disappeared", inst.Title)
+		}
+		if Status(row.Status) != StatusStopped {
+			return fmt.Errorf("stopping source session %q: status was not persisted as stopped (still %q)", inst.Title, row.Status)
+		}
+	}
+	return nil
+}
+
+// BuildSessionTransferBundle snapshots one session row and its conversation
+// files into a portable bundle. The caller has already stopped the source (or
+// decided it was not running); wasRunning records whether the destination
+// should tell the user the moved session can be started.
+func BuildSessionTransferBundle(storage *Storage, inst *Instance, instances []*Instance, groups []*GroupData, wasRunning bool, transferID string) (*SessionTransferBundle, error) {
+	if inst == nil {
+		return nil, fmt.Errorf("no session to export")
+	}
+	if err := validateTransferID(transferID); err != nil {
+		return nil, err
+	}
+	row, err := instanceToRow(inst)
+	if err != nil {
+		return nil, fmt.Errorf("read session row: %w", err)
+	}
+	data, err := exportTransferSessionData(instanceDataFromRow(row))
+	if err != nil {
+		return nil, err
+	}
+	data.TmuxSession = ""
+	data.TmuxSocketName = ""
+	data.SSHHost = ""
+	data.SSHRemotePath = ""
+	data.SandboxContainer = ""
+	data.Status = StatusStopped
+	data.LastStartedAt = time.Time{}
+
+	var sourceGroup *GroupData
+	for _, g := range groups {
+		if g != nil && g.Path == inst.GroupPath {
+			sourceGroup = &GroupData{
+				Name:     termtext.CleanField(g.Name),
+				Path:     termtext.CleanField(g.Path),
+				Expanded: g.Expanded,
+			}
+			break
+		}
+	}
+
+	artifacts, warnings, err := collectSessionTransferArtifacts(inst, instances)
+	if err != nil {
+		return nil, err
+	}
+	bundle := &SessionTransferBundle{
+		Version:     SessionTransferBundleVersion,
+		TransferID:  transferID,
+		Session:     data,
+		Group:       sourceGroup,
+		WasRunning:  wasRunning,
+		Artifacts:   artifacts,
+		Warnings:    warnings,
+		PiSessionID: inst.PiSessionID,
+	}
+	if inst.Tool == "pi" && bundle.PiSessionID == "" {
+		if artifact, piErr := resolveExactPiSessionArtifact(inst); piErr == nil {
+			bundle.PiSessionID = artifact.SessionID
+		}
+	}
+	if err := validateSessionTransferBundle(bundle); err != nil {
+		return nil, fmt.Errorf("build transfer bundle: %w", err)
+	}
+	return bundle, nil
+}
+
+func validateTransferProjectPath(path string) error {
+	if strings.TrimSpace(path) == "" || containsTransferControl(path) || !filepath.IsAbs(path) {
+		return fmt.Errorf("invalid project path")
+	}
+	for _, part := range strings.Split(filepath.ToSlash(path), "/") {
+		if part == ".." {
+			return fmt.Errorf("invalid project path")
+		}
+	}
+	return nil
+}
+
+func localTransferTool(tool string) (string, error) {
+	canonical := CanonicalToolName(strings.TrimSpace(tool))
+	if canonical == "" || !currentRegistry().IsBuiltin(canonical) {
+		return "", fmt.Errorf("session tool %q is not supported for cross-host moves", tool)
+	}
+	return canonical, nil
+}
+
+func transferArtifactKindForTool(tool string) string {
+	switch tool {
+	case "claude":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "gemini":
+		return "gemini"
+	case "pi":
+		return "pi"
+	case "opencode":
+		return "opencode"
+	default:
+		return ""
+	}
+}
+
+func transferPinMode(pin PinMode) PinMode {
+	switch pin {
+	case PinTop, PinBottom:
+		return pin
+	default:
+		return PinNone
+	}
+}
+
+func exportTransferSessionData(s *InstanceData) (*InstanceData, error) {
+	if s == nil {
+		return nil, fmt.Errorf("session transfer bundle has no session")
+	}
+	canonical, err := localTransferTool(s.Tool)
+	if err != nil {
+		return nil, err
+	}
+	out := &InstanceData{
+		ID:             s.ID,
+		Title:          termtext.CleanField(s.Title),
+		ProjectPath:    s.ProjectPath,
+		GroupPath:      termtext.CleanField(s.GroupPath),
+		Order:          s.Order,
+		CreatedAt:      s.CreatedAt,
+		LastAccessedAt: s.LastAccessedAt,
+		Notes:          termtext.CleanText(s.Notes),
+		Color:          termtext.CleanField(s.Color),
+		Pin:            transferPinMode(s.Pin),
+		Favorite:       s.Favorite,
+		TitleLocked:    s.TitleLocked,
+		Tool:           canonical,
+		Status:         StatusStopped,
+	}
+	switch canonical {
+	case "claude":
+		out.ClaudeSessionID = s.ClaudeSessionID
+		out.ClaudeDetectedAt = s.ClaudeDetectedAt
+		out.ClaudeSessionIDUnverified = s.ClaudeSessionIDUnverified
+	case "codex":
+		out.CodexSessionID = s.CodexSessionID
+		out.CodexDetectedAt = s.CodexDetectedAt
+	case "gemini":
+		out.GeminiSessionID = s.GeminiSessionID
+		out.GeminiDetectedAt = s.GeminiDetectedAt
+	case "opencode":
+		out.OpenCodeSessionID = s.OpenCodeSessionID
+		out.OpenCodeDetectedAt = s.OpenCodeDetectedAt
+	}
+	return out, nil
+}
+
+func importTransferSessionData(s *InstanceData) (*InstanceData, error) {
+	if s == nil {
+		return nil, fmt.Errorf("session transfer bundle has no session")
+	}
+	canonical, err := localTransferTool(s.Tool)
+	if err != nil {
+		return nil, err
+	}
+	command := ""
+	if canonical != "shell" {
+		command = GetToolCommand(canonical)
+	}
+	out := &InstanceData{
+		ID:             s.ID,
+		Title:          termtext.CleanField(s.Title),
+		ProjectPath:    s.ProjectPath,
+		GroupPath:      termtext.CleanField(s.GroupPath),
+		Order:          s.Order,
+		CreatedAt:      s.CreatedAt,
+		LastAccessedAt: s.LastAccessedAt,
+		Notes:          termtext.CleanText(s.Notes),
+		Color:          termtext.CleanField(s.Color),
+		Pin:            transferPinMode(s.Pin),
+		Favorite:       s.Favorite,
+		TitleLocked:    s.TitleLocked,
+		Command:        command,
+		Wrapper:        "",
+		Tool:           canonical,
+		Status:         StatusStopped,
+	}
+	switch canonical {
+	case "claude":
+		out.ClaudeSessionID = s.ClaudeSessionID
+		out.ClaudeDetectedAt = s.ClaudeDetectedAt
+		out.ClaudeSessionIDUnverified = s.ClaudeSessionIDUnverified
+	case "codex":
+		out.CodexSessionID = s.CodexSessionID
+		out.CodexDetectedAt = s.CodexDetectedAt
+	case "gemini":
+		out.GeminiSessionID = s.GeminiSessionID
+		out.GeminiDetectedAt = s.GeminiDetectedAt
+	case "opencode":
+		out.OpenCodeSessionID = s.OpenCodeSessionID
+		out.OpenCodeDetectedAt = s.OpenCodeDetectedAt
+	}
+	return out, nil
+}
+
+// PreflightSessionTransferImport validates whether this host can accept the
+// described move without installing files or modifying the registry.
+func PreflightSessionTransferImport(storage *Storage, preflight *SessionTransferPreflight) (*SessionTransferPreflightResult, error) {
+	if storage == nil || storage.GetDB() == nil {
+		return nil, fmt.Errorf("import session transfer: storage is unavailable")
+	}
+	if preflight == nil {
+		return nil, fmt.Errorf("empty session transfer preflight")
+	}
+	if err := validateTransferID(preflight.TransferID); err != nil {
+		return nil, err
+	}
+	if !ValidRemoteSessionID(preflight.SessionID) {
+		return nil, fmt.Errorf("invalid session id %q in transfer preflight", preflight.SessionID)
+	}
+	if strings.TrimSpace(termtext.CleanField(preflight.Title)) == "" {
+		return nil, fmt.Errorf("session %q has an empty title", preflight.SessionID)
+	}
+	if err := validateTransferProjectPath(preflight.ProjectPath); err != nil {
+		return nil, fmt.Errorf("session %q has an invalid project path", preflight.SessionID)
+	}
+	if containsTransferControl(preflight.GroupPath) {
+		return nil, fmt.Errorf("session %q has an invalid group path", preflight.SessionID)
+	}
+	if _, err := localTransferTool(preflight.Tool); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(preflight.ProjectPath)
+	if err != nil {
+		return nil, fmt.Errorf("project path %q does not exist on this host: %w", preflight.ProjectPath, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("project path %q is not a directory on this host", preflight.ProjectPath)
+	}
+
+	row, err := storage.GetDB().LoadInstanceByID(preflight.SessionID)
+	if err != nil {
+		return nil, fmt.Errorf("check destination session %q: %w", preflight.SessionID, err)
+	}
+	limits := currentTransferArtifactLimits()
+	result := &SessionTransferPreflightResult{
+		Ready:                 true,
+		MaxArtifacts:          limits.MaxArtifacts,
+		MaxArtifactBytes:      limits.MaxArtifactBytes,
+		MaxTotalArtifactBytes: limits.MaxTotalArtifactBytes,
+	}
+	if row != nil {
+		existingTransferID := ReadTransferIDFromToolData(row.ToolData)
+		if existingTransferID != "" && existingTransferID == preflight.TransferID {
+			result.AlreadyImported = true
+			return result, nil
+		}
+		return nil, fmt.Errorf("destination already has a session with id %q", preflight.SessionID)
+	}
+	if preflight.ArtifactCount < 0 || preflight.ArtifactCount > limits.MaxArtifacts {
+		return nil, fmt.Errorf("transfer has %d conversation files; destination limit is %d", preflight.ArtifactCount, limits.MaxArtifacts)
+	}
+	if preflight.ArtifactBytes < 0 || preflight.ArtifactBytes > limits.MaxTotalArtifactBytes {
+		return nil, fmt.Errorf("transfer conversation files total %d bytes; destination limit is %d", preflight.ArtifactBytes, limits.MaxTotalArtifactBytes)
+	}
+	if preflight.ArtifactMaxBytes < 0 || preflight.ArtifactMaxBytes > limits.MaxArtifactBytes {
+		return nil, fmt.Errorf("transfer contains a %d-byte conversation file; destination limit is %d", preflight.ArtifactMaxBytes, limits.MaxArtifactBytes)
+	}
+	return result, nil
+}
+
+// PreflightLocalSessionTransfer opens this host's profile storage and runs the
+// move destination preflight.
+func PreflightLocalSessionTransfer(profile string, preflight *SessionTransferPreflight) (*SessionTransferPreflightResult, error) {
+	storage, err := NewStorageWithProfile(profile)
+	if err != nil {
+		return nil, fmt.Errorf("open destination session storage: %w", err)
+	}
+	defer storage.Close()
+	return PreflightSessionTransferImport(storage, preflight)
+}
+
+func checkTransferPreflightStats(preflight *SessionTransferPreflight, limits *SessionTransferPreflightResult) error {
+	if limits == nil {
+		return fmt.Errorf("destination returned no preflight limits")
+	}
+	if preflight.ArtifactCount > limits.MaxArtifacts {
+		return fmt.Errorf("transfer has %d conversation files; destination limit is %d", preflight.ArtifactCount, limits.MaxArtifacts)
+	}
+	if preflight.ArtifactBytes > limits.MaxTotalArtifactBytes {
+		return fmt.Errorf("transfer conversation files total %d bytes; destination limit is %d", preflight.ArtifactBytes, limits.MaxTotalArtifactBytes)
+	}
+	if preflight.ArtifactMaxBytes > limits.MaxArtifactBytes {
+		return fmt.Errorf("transfer contains a %d-byte conversation file; destination limit is %d", preflight.ArtifactMaxBytes, limits.MaxArtifactBytes)
+	}
+	return nil
+}
+
+// SessionTransferStatus looks up whether a specific transfer id produced the
+// destination row. It is used after an ambiguous import response.
+func SessionTransferStatus(storage *Storage, transferID, sessionID string) (*SessionTransferStatusResult, error) {
+	if storage == nil || storage.GetDB() == nil {
+		return nil, fmt.Errorf("import session transfer: storage is unavailable")
+	}
+	if err := validateTransferID(transferID); err != nil {
+		return nil, err
+	}
+	if !ValidRemoteSessionID(sessionID) {
+		return nil, fmt.Errorf("invalid session id %q", sessionID)
+	}
+	row, err := storage.GetDB().LoadInstanceByID(sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("load destination session %q: %w", sessionID, err)
+	}
+	if row == nil {
+		return &SessionTransferStatusResult{Found: false}, nil
+	}
+	recorded := ReadTransferIDFromToolData(row.ToolData)
+	if recorded == "" {
+		return &SessionTransferStatusResult{Found: false}, nil
+	}
+	if recorded != transferID {
+		return nil, fmt.Errorf("destination session %q belongs to transfer %q, not %q", sessionID, recorded, transferID)
+	}
+	return &SessionTransferStatusResult{
+		Found:      true,
+		ID:         row.ID,
+		Title:      termtext.CleanField(row.Title),
+		TransferID: recorded,
+	}, nil
+}
+
+// ImportSessionTransferBundle installs a bundle into the local storage. It
+// treats every bundle field as untrusted data: the session is rebuilt from
+// this host's tool allow-list, conversation files are confined to locally
+// computed roots and existing files are never overwritten, and the destination
+// is never started automatically.
+func ImportSessionTransferBundle(storage *Storage, bundle *SessionTransferBundle) (*SessionTransferResult, error) {
+	if storage == nil || storage.GetDB() == nil {
+		return nil, fmt.Errorf("import session transfer: storage is unavailable")
+	}
+	if err := validateSessionTransferBundle(bundle); err != nil {
+		return nil, err
+	}
+	data, err := importTransferSessionData(bundle.Session)
+	if err != nil {
+		return nil, err
+	}
+	if existing, err := storage.GetDB().LoadInstanceByID(data.ID); err != nil {
+		return nil, fmt.Errorf("check destination session %q: %w", data.ID, err)
+	} else if existing != nil {
+		if recorded := ReadTransferIDFromToolData(existing.ToolData); recorded != "" && recorded == bundle.TransferID {
+			warnings := sanitizeTransferWarnings(bundle.Warnings)
+			warnings = append(warnings, transferNotStartedWarning(bundle.WasRunning)...)
+			return &SessionTransferResult{
+				Success:         true,
+				ID:              existing.ID,
+				Title:           termtext.CleanField(existing.Title),
+				TransferID:      bundle.TransferID,
+				AlreadyImported: true,
+				WasRunning:      bundle.WasRunning,
+				Warnings:        warnings,
+			}, nil
+		}
+		return nil, fmt.Errorf("destination already has a session with id %q", data.ID)
+	}
+	projectInfo, err := os.Stat(data.ProjectPath)
+	if err != nil {
+		return nil, fmt.Errorf("project path %q does not exist on this host: %w", data.ProjectPath, err)
+	}
+	if !projectInfo.IsDir() {
+		return nil, fmt.Errorf("project path %q is not a directory on this host", data.ProjectPath)
+	}
+
+	storageData := &StorageData{Instances: []*InstanceData{data}}
+	converted, _, err := storage.convertToInstances(storageData)
+	if err != nil {
+		return nil, fmt.Errorf("build session %q: %w", data.Title, err)
+	}
+	if len(converted) != 1 || converted[0] == nil {
+		return nil, fmt.Errorf("build session %q: no instance produced", data.Title)
+	}
+	inst := converted[0]
+	inst.TransferID = bundle.TransferID
+	inst.Status = StatusStopped
+	inst.TmuxSocketName = GetTmuxSettings().GetSocketName()
+	inst.recreateTmuxSession()
+	if data.Tool == "pi" && bundle.PiSessionID != "" {
+		inst.PiSessionID = bundle.PiSessionID
+	}
+
+	warnings := sanitizeTransferWarnings(bundle.Warnings)
+	if data.Tool != "" && data.Tool != "shell" && nativeConversationID(inst) != "" && len(bundle.Artifacts) == 0 {
+		warnings = append(warnings, fmt.Sprintf("conversation history for %s was not included in the transfer; the session moves without it", data.Tool))
+	}
+
+	written, piPath, installer, err := installTransferArtifacts(inst, bundle.Artifacts)
+	if err != nil {
+		return nil, err
+	}
+	if piPath != "" {
+		inst.PiSessionPath = piPath
+	}
+
+	existingInstances, existingGroups, err := storage.LoadWithGroups()
+	if err != nil {
+		rollbackErr := installer.rollback()
+		if rollbackErr != nil {
+			return nil, fmt.Errorf("load destination sessions: %w (rollback also failed: %v)", err, rollbackErr)
+		}
+		return nil, fmt.Errorf("load destination sessions: %w", err)
+	}
+	all := make([]*Instance, 0, len(existingInstances)+1)
+	for _, existing := range existingInstances {
+		if existing != nil && existing.ID != inst.ID {
+			all = append(all, existing)
+		}
+	}
+	all = append(all, inst)
+	tree := NewGroupTreeWithGroups(all, existingGroups)
+	applyTransferGroupMetadata(tree, existingGroups, inst.GroupPath, bundle.Group)
+
+	if err := storage.InsertSessionAndVerify(inst, tree); err != nil {
+		rollbackErr := installer.rollback()
+		if rollbackErr != nil {
+			return nil, fmt.Errorf("insert moved session %q: %w (rollback also failed: %v)", inst.Title, err, rollbackErr)
+		}
+		return nil, fmt.Errorf("insert moved session %q: %w", inst.Title, err)
+	}
+	// InsertSessionAndVerify already verifies the row; this final check keeps
+	// an impossible absence from being reported as a success that would let
+	// the caller delete its source.
+	if exists, verifyErr := storage.InstanceExists(inst.ID); verifyErr != nil || !exists {
+		rollbackErr := installer.rollback()
+		if deleteErr := storage.DeleteInstance(inst.ID); deleteErr != nil && rollbackErr == nil {
+			rollbackErr = deleteErr
+		}
+		if verifyErr == nil {
+			verifyErr = fmt.Errorf("destination row %q is missing after insert", inst.ID)
+		}
+		if rollbackErr != nil {
+			return nil, fmt.Errorf("verify moved session %q: %w (rollback also failed: %v)", inst.Title, verifyErr, rollbackErr)
+		}
+		return nil, fmt.Errorf("verify moved session %q: %w", inst.Title, verifyErr)
+	}
+	warnings = append(warnings, transferNotStartedWarning(bundle.WasRunning)...)
+	return &SessionTransferResult{
+		Success:    true,
+		ID:         inst.ID,
+		Title:      inst.Title,
+		TransferID: bundle.TransferID,
+		Started:    false,
+		WasRunning: bundle.WasRunning,
+		Artifacts:  written,
+		Warnings:   warnings,
+	}, nil
+}
+
+func transferNotStartedWarning(wasRunning bool) []string {
+	if !wasRunning {
+		return nil
+	}
+	return []string{"source session was running; the moved session was not started automatically — review it and start it manually"}
+}
+
+func sanitizeTransferWarnings(warnings []string) []string {
+	if len(warnings) == 0 {
+		return nil
+	}
+	limit := len(warnings)
+	if limit > 20 {
+		limit = 20
+	}
+	out := make([]string, 0, limit)
+	for _, warning := range warnings[:limit] {
+		cleaned := termtext.CleanField(warning)
+		if cleaned != "" {
+			cleaned = runewidth.Truncate(cleaned, 500, "…")
+			out = append(out, cleaned)
+		}
+	}
+	return out
+}
+
+func applyTransferGroupMetadata(tree *GroupTree, existing []*GroupData, groupPath string, source *GroupData) {
+	if tree == nil || source == nil || groupPath == "" {
+		return
+	}
+	for _, g := range existing {
+		if g != nil && g.Path == groupPath {
+			return
+		}
+	}
+	group, ok := tree.Groups[groupPath]
+	if !ok || group == nil {
+		return
+	}
+	if name := termtext.CleanField(source.Name); name != "" {
+		group.Name = name
+	}
+	group.Expanded = source.Expanded
+}
+
+// MoveLocalSessionToRemote preflights the remote destination, then stops a
+// local session, exports it, imports it on the configured remote, and removes
+// the local row only after the remote confirms the import.
+func MoveLocalSessionToRemote(ctx context.Context, profile, remoteName, sessionID string, opts SessionTransferOptions) (*SessionTransferResult, error) {
+	config, err := LoadUserConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load configuration: %w", err)
+	}
+	if config == nil || config.Remotes == nil {
+		return nil, fmt.Errorf("remote %q is not configured", remoteName)
+	}
+	rc, ok := config.Remotes[remoteName]
+	if !ok {
+		return nil, fmt.Errorf("remote %q is not configured", remoteName)
+	}
+	storage, err := NewStorageWithProfile(profile)
+	if err != nil {
+		return nil, fmt.Errorf("open session storage: %w", err)
+	}
+	defer storage.Close()
+	instances, groups, err := storage.LoadWithGroups()
+	if err != nil {
+		return nil, fmt.Errorf("load sessions: %w", err)
+	}
+	inst := findTransferInstance(instances, sessionID)
+	if inst == nil {
+		return nil, fmt.Errorf("session %q not found", sessionID)
+	}
+	if inst.IsSSH() {
+		return nil, fmt.Errorf("cannot move SSH-wrapper session %q to remote %q; add it on that remote instead", inst.Title, remoteName)
+	}
+	info := ProbeTransferInfo(inst)
+	if info.Running && info.Busy && !opts.CancelBusy {
+		return nil, &TransferBusyError{Info: info}
+	}
+	transferID := NewSessionTransferID()
+	candidates, _, err := collectSessionTransferArtifactCandidates(inst, instances)
+	if err != nil {
+		return nil, fmt.Errorf("inspect conversation files: %w", err)
+	}
+	count, total := transferCandidateStats(candidates)
+	preflight := &SessionTransferPreflight{
+		TransferID:       transferID,
+		SessionID:        inst.ID,
+		Title:            inst.Title,
+		ProjectPath:      inst.ProjectPath,
+		GroupPath:        inst.GroupPath,
+		Tool:             inst.Tool,
+		ArtifactCount:    count,
+		ArtifactBytes:    total,
+		ArtifactMaxBytes: transferCandidateMaxSize(candidates),
+	}
+	runner := newSessionTransferRunner(remoteName, rc)
+	preflightResult, err := runner.TransferPreflight(ctx, preflight)
+	if err != nil {
+		return nil, fmt.Errorf("remote %q cannot receive %q: %w", remoteName, inst.Title, err)
+	}
+	if preflightResult == nil || !preflightResult.Ready {
+		return nil, fmt.Errorf("remote %q did not confirm it can receive %q", remoteName, inst.Title)
+	}
+	if err := checkTransferPreflightStats(preflight, preflightResult); err != nil {
+		return nil, err
+	}
+
+	release, err := acquireInstanceSpawnLock(inst.ID)
+	if err != nil {
+		return nil, fmt.Errorf("locking source session %q: %w", inst.Title, err)
+	}
+	defer release()
+	preGen := spawnGenerationSnapshot(inst.ID)
+
+	// Re-probe after taking the spawn lock: the session may have become busy
+	// between the first probe and the preflight round trip.
+	info = ProbeTransferInfo(inst)
+	if info.Running && info.Busy && !opts.CancelBusy {
+		return nil, &TransferBusyError{Info: info}
+	}
+	if info.Running {
+		if err := StopSessionForTransfer(storage, inst, info); err != nil {
+			return nil, err
+		}
+	}
+	bundle, err := BuildSessionTransferBundle(storage, inst, instances, groups, info.Running, transferID)
+	if err != nil {
+		return nil, err
+	}
+	remoteResult, importErr := runner.ImportSessionTransfer(ctx, bundle)
+	if importErr != nil {
+		status, statusErr := runner.TransferStatus(ctx, transferID, inst.ID)
+		switch {
+		case statusErr != nil:
+			state := "left intact"
+			if info.Running {
+				state = "left stopped"
+			}
+			return nil, fmt.Errorf("moving %q to remote %q has an unknown result (local session %s; transfer id %s): import failed: %w; destination status query failed: %v", inst.Title, remoteName, state, transferID, importErr, statusErr)
+		case status != nil && status.Found && status.ID == inst.ID && status.TransferID == transferID:
+			remoteResult = &SessionTransferResult{
+				Success:    true,
+				ID:         status.ID,
+				Title:      status.Title,
+				TransferID: transferID,
+				Started:    false,
+				WasRunning: bundle.WasRunning,
+				Artifacts:  len(bundle.Artifacts),
+				Warnings:   sanitizeTransferWarnings(bundle.Warnings),
+			}
+			remoteResult.Warnings = append(remoteResult.Warnings, transferNotStartedWarning(bundle.WasRunning)...)
+		case status == nil || !status.Found:
+			state := "left intact"
+			if info.Running {
+				state = "left stopped"
+			}
+			return nil, fmt.Errorf("moving %q to remote %q failed (local session %s): %w", inst.Title, remoteName, state, importErr)
+		default:
+			return nil, fmt.Errorf("moving %q to remote %q has an unknown result (local session %s; transfer id %s): remote reported a mismatched destination session", inst.Title, remoteName, "left stopped", transferID)
+		}
+	}
+	if remoteResult == nil || remoteResult.ID != inst.ID {
+		return nil, fmt.Errorf("moving %q to remote %q failed: remote acknowledged a different session; local source retained", inst.Title, remoteName)
+	}
+	if remoteResult.TransferID != "" && remoteResult.TransferID != transferID {
+		return nil, fmt.Errorf("moving %q to remote %q failed: remote acknowledged a different transfer; local source retained", inst.Title, remoteName)
+	}
+	remaining := make([]*Instance, 0, len(instances))
+	for _, other := range instances {
+		if other != nil && other.ID != inst.ID {
+			remaining = append(remaining, other)
+		}
+	}
+	groupTree := NewGroupTreeWithGroups(remaining, groups)
+	result := &SessionTransferResult{
+		Success:    true,
+		ID:         remoteResult.ID,
+		Title:      remoteResult.Title,
+		TransferID: transferID,
+		From:       "local",
+		To:         "remote:" + remoteName,
+		Started:    false,
+		WasRunning: remoteResult.WasRunning || info.Running,
+		Artifacts:  remoteResult.Artifacts,
+		Warnings:   sanitizeTransferWarnings(remoteResult.Warnings),
+	}
+	row, err := storage.GetDB().LoadInstanceByID(inst.ID)
+	if err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("moved to remote %q, but checking the local source row failed: %v", remoteName, err))
+		return result, nil
+	}
+	if row == nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("moved to remote %q, but the local source row was already gone", remoteName))
+		return result, nil
+	}
+	if Status(row.Status) != StatusStopped || spawnedSince(inst.ID, preGen) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("moved to remote %q, but the local source changed while moving (status %s); local row retained", remoteName, row.Status))
+		return result, nil
+	}
+	if err := storage.RemoveSessionAndVerify(inst.ID, remaining, groupTree); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("moved to remote %q, but removing the local row failed: %v", remoteName, err))
+		return result, nil
+	}
+	CleanupRemovedSession(storage.Profile(), inst.ID)
+	// Advance the spawn generation so a concurrent Start that loaded the row
+	// before the move and waited on the spawn lock does not spawn a ghost.
+	recordInstanceSpawn(inst.ID)
+	return result, nil
+}
+
+// MoveRemoteSessionToLocal preflights the local destination and the remote
+// source, stops and exports the remote session, imports it locally, and removes
+// the remote source row non-force only after the local import succeeds.
+func MoveRemoteSessionToLocal(ctx context.Context, profile, remoteName, sessionID string, opts SessionTransferOptions) (*SessionTransferResult, error) {
+	config, err := LoadUserConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load configuration: %w", err)
+	}
+	if config == nil || config.Remotes == nil {
+		return nil, fmt.Errorf("remote %q is not configured", remoteName)
+	}
+	rc, ok := config.Remotes[remoteName]
+	if !ok {
+		return nil, fmt.Errorf("remote %q is not configured", remoteName)
+	}
+	runner := newSessionTransferRunner(remoteName, rc)
+	info, err := runner.TransferInfo(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("inspect remote session %q on %q: %w", sessionID, remoteName, err)
+	}
+	if info == nil || info.ID == "" {
+		return nil, fmt.Errorf("remote %q returned no session information for %q", remoteName, sessionID)
+	}
+	if info.ID != sessionID {
+		return nil, fmt.Errorf("remote %q answered for session %q, expected %q; nothing was moved", remoteName, info.ID, sessionID)
+	}
+	if info.Running && info.Busy && !opts.CancelBusy {
+		return nil, &TransferBusyError{Info: *info}
+	}
+	transferID := NewSessionTransferID()
+	preflight := &SessionTransferPreflight{
+		TransferID:       transferID,
+		SessionID:        info.ID,
+		Title:            info.Title,
+		ProjectPath:      info.ProjectPath,
+		GroupPath:        info.GroupPath,
+		Tool:             info.Tool,
+		ArtifactCount:    info.ArtifactCount,
+		ArtifactBytes:    info.ArtifactBytes,
+		ArtifactMaxBytes: info.ArtifactMaxBytes,
+	}
+	preflightResult, err := PreflightLocalSessionTransfer(profile, preflight)
+	if err != nil {
+		return nil, fmt.Errorf("this host cannot receive %q from remote %q: %w", info.Title, remoteName, err)
+	}
+	if err := checkTransferPreflightStats(preflight, preflightResult); err != nil {
+		return nil, fmt.Errorf("this host cannot receive %q from remote %q: %w", info.Title, remoteName, err)
+	}
+	bundle, err := runner.ExportSessionTransfer(ctx, sessionID, TransferExportOptions{
+		TransferID: transferID,
+		ExpectedID: sessionID,
+		// Always ask export to stop if needed: the session could start between
+		// the probe above and this call, and export re-probes on the remote.
+		Stop:       true,
+		CancelBusy: opts.CancelBusy,
+	})
+	if err != nil {
+		var busy *TransferBusyError
+		if errors.As(err, &busy) {
+			return nil, busy
+		}
+		return nil, fmt.Errorf("export session %q from remote %q: %w", info.Title, remoteName, err)
+	}
+	if bundle == nil || bundle.Session == nil {
+		return nil, fmt.Errorf("remote %q returned an empty transfer bundle", remoteName)
+	}
+	if bundle.Session.ID != sessionID {
+		return nil, fmt.Errorf("remote %q returned a bundle for session %q, expected %q; nothing imported or removed", remoteName, bundle.Session.ID, sessionID)
+	}
+	if bundle.TransferID != transferID {
+		return nil, fmt.Errorf("remote %q returned a bundle for transfer %q, expected %q; nothing imported or removed", remoteName, bundle.TransferID, transferID)
+	}
+	storage, err := NewStorageWithProfile(profile)
+	if err != nil {
+		return nil, fmt.Errorf("open session storage: %w", err)
+	}
+	defer storage.Close()
+	title := info.Title
+	if bundle.Session.Title != "" {
+		title = termtext.CleanField(bundle.Session.Title)
+	}
+	result, err := ImportSessionTransferBundle(storage, bundle)
+	if err != nil {
+		state := "left intact"
+		if bundle.WasRunning {
+			state = "left stopped"
+		}
+		return nil, fmt.Errorf("moving %q from remote %q failed (source on %s %s): %w", title, remoteName, remoteName, state, err)
+	}
+	result.From = "remote:" + remoteName
+	result.To = "local"
+	if err := runner.RemoveSession(ctx, sessionID); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("moved to local, but removing the source row on %s failed: %v", remoteName, err))
+	}
+	return result, nil
+}
+
+// --- conversation artifacts ---
+
+type transferArtifactCandidate struct {
+	kind string
+	rel  string
+	path string
+	size int64
+}
+
+func transferCandidateStats(candidates []transferArtifactCandidate) (int, int64) {
+	var total int64
+	for _, c := range candidates {
+		total += c.size
+	}
+	return len(candidates), total
+}
+
+func transferCandidateMaxSize(candidates []transferArtifactCandidate) int64 {
+	var maxSize int64
+	for _, c := range candidates {
+		if c.size > maxSize {
+			maxSize = c.size
+		}
+	}
+	return maxSize
+}
+
+func collectSessionTransferArtifactCandidates(inst *Instance, peers []*Instance) ([]transferArtifactCandidate, []string, error) {
+	if inst == nil {
+		return nil, nil, nil
+	}
+	var candidates []transferArtifactCandidate
+	addFile := func(kind, relPath, path string) error {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("inspect %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular transfer artifact %s", path)
+		}
+		candidates = append(candidates, transferArtifactCandidate{
+			kind: kind,
+			rel:  filepath.ToSlash(relPath),
+			path: path,
+			size: info.Size(),
+		})
+		return nil
+	}
+	addDir := func(kind, relBase, dir string) error {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("refusing non-directory transfer artifact %s", dir)
+		}
+		return filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+				return fmt.Errorf("refusing non-regular transfer artifact %s", path)
+			}
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			return addFile(kind, filepath.Join(relBase, rel), path)
+		})
+	}
+
+	supported := transferArtifactKindForTool(CanonicalToolName(inst.Tool)) != ""
+	if IsClaudeCompatible(inst.Tool) && inst.ClaudeSessionID != "" {
+		path := transferClaudeTranscriptPath(inst)
+		if path != "" {
+			base := filepath.Base(path)
+			if err := addFile("claude", base, path); err != nil {
+				return nil, nil, err
+			}
+			companion := filepath.Join(filepath.Dir(path), inst.ClaudeSessionID)
+			if err := addDir("claude", inst.ClaudeSessionID, companion); err != nil {
+				return nil, nil, fmt.Errorf("collect Claude subagent transcripts: %w", err)
+			}
+		}
+	}
+	if IsCodexCompatible(inst.Tool) && inst.CodexSessionID != "" {
+		home := ExpandPath(CodexHomeDirForInstance(inst))
+		seen := map[string]bool{}
+		var paths []string
+		if matches, globErr := exactCodexRolloutMatches(inst.CodexSessionID, home); globErr == nil {
+			paths = append(paths, matches...)
+		}
+		if live := CodexLiveRolloutPath(inst, peers); live != "" {
+			paths = append(paths, live)
+		}
+		for _, path := range paths {
+			if seen[path] {
+				continue
+			}
+			seen[path] = true
+			rel, relErr := filepath.Rel(home, path)
+			if relErr != nil || strings.HasPrefix(rel, "..") {
+				continue
+			}
+			if err := addFile("codex", rel, path); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if inst.Tool == "gemini" && inst.GeminiSessionID != "" {
+		path := transferGeminiTranscriptPath(inst)
+		if path != "" {
+			if err := addFile("gemini", filepath.Base(path), path); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if inst.Tool == "pi" {
+		if artifact, err := resolveExactPiSessionArtifact(inst); err == nil && artifact.Path != "" {
+			if err := addFile("pi", filepath.Base(artifact.Path), artifact.Path); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if inst.Tool == "opencode" && inst.OpenCodeSessionID != "" {
+		home, _ := os.UserHomeDir()
+		storageDir := openCodeStorageDir(home)
+		if storageDir != "" {
+			sessionPath := findOpenCodeTransferSession(storageDir, inst.OpenCodeSessionID)
+			if sessionPath != "" {
+				rel, _ := filepath.Rel(storageDir, sessionPath)
+				if err := addFile("opencode", rel, sessionPath); err != nil {
+					return nil, nil, err
+				}
+			}
+			messageDir := filepath.Join(storageDir, "message", inst.OpenCodeSessionID)
+			entries, _ := os.ReadDir(messageDir)
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+					continue
+				}
+				msgPath := filepath.Join(messageDir, entry.Name())
+				rel, _ := filepath.Rel(storageDir, msgPath)
+				if err := addFile("opencode", rel, msgPath); err != nil {
+					return nil, nil, err
+				}
+				msgID := strings.TrimSuffix(entry.Name(), ".json")
+				partDir := filepath.Join(storageDir, "part", msgID)
+				if err := addDir("opencode", filepath.Join("part", msgID), partDir); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+
+	var warnings []string
+	if native := nativeConversationID(inst); native != "" && inst.Tool != "" && inst.Tool != "shell" {
+		if !supported {
+			warnings = append(warnings, fmt.Sprintf("conversation history for %s is not transferred; the session moves without it", inst.Tool))
+		} else if len(candidates) == 0 {
+			warnings = append(warnings, fmt.Sprintf("conversation history for %s was not found; the session moves without it", inst.Tool))
+		}
+	}
+	return candidates, warnings, nil
+}
+
+func collectSessionTransferArtifacts(inst *Instance, peers []*Instance) ([]SessionTransferArtifact, []string, error) {
+	candidates, warnings, err := collectSessionTransferArtifactCandidates(inst, peers)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkTransferArtifactStats(len(candidates), 0); err != nil {
+		return nil, nil, err
+	}
+	var artifacts []SessionTransferArtifact
+	var total int64
+	for _, candidate := range candidates {
+		if total >= maxTransferTotalArtifactBytes {
+			return nil, nil, fmt.Errorf("transfer conversation files exceed %d bytes", maxTransferTotalArtifactBytes)
+		}
+		remaining := maxTransferTotalArtifactBytes - total
+		limit := maxTransferArtifactBytes
+		if remaining < limit {
+			limit = remaining
+		}
+		if candidate.size > limit {
+			return nil, nil, fmt.Errorf("transfer artifact %s exceeds %d bytes", candidate.path, limit)
+		}
+		gz, n, err := gzipTransferFile(candidate.path, limit)
+		if err != nil {
+			return nil, nil, err
+		}
+		total += n
+		artifacts = append(artifacts, SessionTransferArtifact{
+			Kind: candidate.kind,
+			Path: candidate.rel,
+			Gzip: gz,
+		})
+	}
+	return artifacts, warnings, nil
+}
+
+func checkTransferArtifactStats(count int, total int64) error {
+	if count > maxTransferArtifactCount {
+		return fmt.Errorf("transfer has %d conversation files; limit is %d", count, maxTransferArtifactCount)
+	}
+	if total > maxTransferTotalArtifactBytes {
+		return fmt.Errorf("transfer conversation files exceed %d bytes", maxTransferTotalArtifactBytes)
+	}
+	return nil
+}
+
+func nativeConversationID(inst *Instance) string {
+	if inst == nil {
+		return ""
+	}
+	for _, id := range []string{
+		inst.ClaudeSessionID, inst.CodexSessionID, inst.GeminiSessionID,
+		inst.OpenCodeSessionID, inst.PiSessionID, inst.CopilotSessionID,
+		inst.GenericSessionID, inst.HermesSessionID, inst.KimiSessionID,
+		inst.DevinSessionID, inst.AntigravitySessionID,
+	} {
+		if id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func transferClaudeTranscriptPath(inst *Instance) string {
+	if inst == nil || inst.ClaudeSessionID == "" {
+		return ""
+	}
+	if path := ListedTranscriptPath(inst); path != "" {
+		return path
+	}
+	path := ClaudeTranscriptPathForInstance(inst)
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		return path
+	}
+	return ""
+}
+
+func transferGeminiTranscriptPath(inst *Instance) string {
+	if inst == nil || inst.GeminiSessionID == "" || len(inst.GeminiSessionID) < 8 {
+		return ""
+	}
+	sessionsDir := GetGeminiSessionsDir(inst.ProjectPath)
+	if sessionsDir != "" {
+		pattern := filepath.Join(sessionsDir, "session-*-"+inst.GeminiSessionID[:8]+".json")
+		if files, _ := filepath.Glob(pattern); len(files) > 0 {
+			return files[0]
+		}
+	}
+	return findGeminiSessionInAllProjects(inst.GeminiSessionID)
+}
+
+func findOpenCodeTransferSession(storageDir, sessionID string) string {
+	sessionRoot := filepath.Join(storageDir, "session")
+	target := sessionID + ".json"
+	var found string
+	_ = filepath.WalkDir(sessionRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		if d.Name() == target {
+			found = path
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func gzipTransferFile(path string, limit int64) ([]byte, int64, error) {
+	f, err := os.Open(path) // #nosec G304 -- path comes from the session's own transcript resolver
+	if err != nil {
+		return nil, 0, fmt.Errorf("open transfer artifact: %w", err)
+	}
+	defer f.Close()
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, 0, err
+	}
+	written, err := io.Copy(zw, io.LimitReader(f, limit+1))
+	if err != nil {
+		_ = zw.Close()
+		return nil, 0, fmt.Errorf("read transfer artifact: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, 0, err
+	}
+	if written > limit {
+		return nil, 0, fmt.Errorf("transfer artifact %s exceeds %d bytes", path, limit)
+	}
+	return buf.Bytes(), written, nil
+}
+
+type transferArtifactInstaller struct {
+	installed   []string
+	createdDirs []string
+}
+
+func (w *transferArtifactInstaller) rollback() error {
+	var firstErr error
+	for i := len(w.installed) - 1; i >= 0; i-- {
+		if err := os.Remove(w.installed[i]); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for i := len(w.createdDirs) - 1; i >= 0; i-- {
+		if err := os.Remove(w.createdDirs[i]); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func installTransferArtifacts(inst *Instance, artifacts []SessionTransferArtifact) (int, string, *transferArtifactInstaller, error) {
+	installer := &transferArtifactInstaller{}
+	if err := checkTransferArtifactStats(len(artifacts), 0); err != nil {
+		return 0, "", installer, fmt.Errorf("install conversation files: %w", err)
+	}
+	home, _ := os.UserHomeDir()
+	var piPath string
+	written := 0
+	var total int64
+	for _, artifact := range artifacts {
+		root, err := transferArtifactRoot(inst, artifact.Kind, home)
+		if err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install conversation files: %w", err)
+		}
+		rel, err := cleanTransferRelPath(artifact.Path)
+		if err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("invalid %s artifact path %q: %w", artifact.Kind, artifact.Path, err)
+		}
+		target := filepath.Join(root, rel)
+		if err := transferPathInsideRoot(root, target); err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install conversation files: %w", err)
+		}
+		if info, statErr := os.Lstat(target); statErr == nil {
+			_ = installer.rollback()
+			if info.Mode()&os.ModeSymlink != 0 {
+				return written, piPath, installer, fmt.Errorf("install %s artifact %q: destination is a symlink", artifact.Kind, artifact.Path)
+			}
+			return written, piPath, installer, fmt.Errorf("install %s artifact %q: refusing to overwrite existing file", artifact.Kind, artifact.Path)
+		} else if !os.IsNotExist(statErr) {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install %s artifact %q: %w", artifact.Kind, artifact.Path, statErr)
+		}
+		remaining := maxTransferTotalArtifactBytes - total
+		limit := maxTransferArtifactBytes
+		if remaining < limit {
+			limit = remaining
+		}
+		if limit <= 0 {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install conversation files: transfer exceeds %d bytes", maxTransferTotalArtifactBytes)
+		}
+		data, err := gunzipTransferArtifact(artifact.Gzip, limit)
+		if err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("read %s artifact %q: %w", artifact.Kind, artifact.Path, err)
+		}
+		total += int64(len(data))
+		if err := ensureNoSymlinkPath(filepath.Dir(target)); err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install %s artifact %q: %w", artifact.Kind, artifact.Path, err)
+		}
+		if err := createTransferArtifactDirs(filepath.Dir(target), installer); err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install %s artifact %q: %w", artifact.Kind, artifact.Path, err)
+		}
+		if err := writeTransferArtifactNoReplace(target, data); err != nil {
+			_ = installer.rollback()
+			return written, piPath, installer, fmt.Errorf("install %s artifact %q: %w", artifact.Kind, artifact.Path, err)
+		}
+		installer.installed = append(installer.installed, target)
+		written++
+		if artifact.Kind == "pi" {
+			piPath = target
+		}
+	}
+	return written, piPath, installer, nil
+}
+
+func createTransferArtifactDirs(dir string, installer *transferArtifactInstaller) error {
+	var missing []string
+	cur := dir
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o700); err != nil {
+			if os.IsExist(err) {
+				info, statErr := os.Lstat(missing[i])
+				if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("path component is not a directory: %s", missing[i])
+				}
+				continue
+			}
+			return err
+		}
+		installer.createdDirs = append(installer.createdDirs, missing[i])
+	}
+	return nil
+}
+
+func writeTransferArtifactNoReplace(target string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".transfer-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(tmpName, target); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("refusing to overwrite existing file")
+		}
+		return err
+	}
+	if err := os.Remove(tmpName); err != nil {
+		_ = os.Remove(target)
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func transferArtifactRoot(inst *Instance, kind, home string) (string, error) {
+	switch kind {
+	case "claude":
+		configDir := GetClaudeConfigDirForInstance(inst)
+		projectKey := ConvertToClaudeDirName(inst.EffectiveWorkingDir())
+		if projectKey == "" {
+			projectKey = "-"
+		}
+		return filepath.Join(configDir, "projects", projectKey), nil
+	case "codex":
+		homeDir := ExpandPath(CodexHomeDirForInstance(inst))
+		if homeDir == "" {
+			return "", fmt.Errorf("resolve Codex home for transfer")
+		}
+		return homeDir, nil
+	case "gemini":
+		dir := GetGeminiSessionsDir(inst.ProjectPath)
+		if dir == "" {
+			return "", fmt.Errorf("resolve Gemini sessions dir for transfer")
+		}
+		return dir, nil
+	case "pi":
+		dir := filepath.Join(home, ".pi", "agent-deck", inst.ID)
+		return dir, nil
+	case "opencode":
+		dir := openCodeStorageDir(home)
+		if dir == "" {
+			return "", fmt.Errorf("resolve OpenCode storage dir for transfer")
+		}
+		return dir, nil
+	default:
+		return "", fmt.Errorf("unsupported session transfer artifact kind %q", kind)
+	}
+}
+
+func cleanTransferRelPath(rel string) (string, error) {
+	if rel == "" || containsTransferControl(rel) || strings.ContainsRune(rel, '\\') {
+		return "", fmt.Errorf("empty or invalid path")
+	}
+	if strings.HasPrefix(rel, "/") {
+		return "", fmt.Errorf("path must be relative")
+	}
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("path escapes its transfer root")
+		}
+	}
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if clean == "." || clean == ".." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes its transfer root")
+	}
+	return clean, nil
+}
+
+func transferPathInsideRoot(root, target string) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("transfer artifact path escapes %s", root)
+	}
+	return ensureNoSymlinkPath(filepath.Dir(target))
+}
+
+func gunzipTransferArtifact(gz []byte, limit int64) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	data, err := io.ReadAll(io.LimitReader(zr, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("artifact exceeds %d bytes", limit)
+	}
+	return data, nil
+}
+
+func containsTransferControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSessionTransferBundle(bundle *SessionTransferBundle) error {
+	if bundle == nil {
+		return fmt.Errorf("empty session transfer bundle")
+	}
+	if bundle.Version != SessionTransferBundleVersion {
+		return fmt.Errorf("unsupported session transfer bundle version %d", bundle.Version)
+	}
+	if err := validateTransferID(bundle.TransferID); err != nil {
+		return err
+	}
+	if bundle.Session == nil {
+		return fmt.Errorf("session transfer bundle has no session")
+	}
+	if err := checkTransferArtifactStats(len(bundle.Artifacts), 0); err != nil {
+		return err
+	}
+	s := bundle.Session
+	if !ValidRemoteSessionID(s.ID) {
+		return fmt.Errorf("invalid session id %q in transfer bundle", s.ID)
+	}
+	if strings.TrimSpace(termtext.CleanField(s.Title)) == "" {
+		return fmt.Errorf("session %q has an empty title", s.ID)
+	}
+	canonical, err := localTransferTool(s.Tool)
+	if err != nil {
+		return err
+	}
+	if err := validateTransferProjectPath(s.ProjectPath); err != nil {
+		return fmt.Errorf("session %q has an invalid project path", s.ID)
+	}
+	if containsTransferControl(s.GroupPath) {
+		return fmt.Errorf("session %q has an invalid group path", s.ID)
+	}
+	switch canonical {
+	case "claude":
+		if s.ClaudeSessionID != "" && !ValidRemoteSessionID(s.ClaudeSessionID) {
+			return fmt.Errorf("invalid Claude session id %q in transfer bundle", s.ClaudeSessionID)
+		}
+	case "codex":
+		if s.CodexSessionID != "" && !ValidRemoteSessionID(s.CodexSessionID) {
+			return fmt.Errorf("invalid Codex session id %q in transfer bundle", s.CodexSessionID)
+		}
+	case "gemini":
+		if s.GeminiSessionID != "" && !ValidRemoteSessionID(s.GeminiSessionID) {
+			return fmt.Errorf("invalid Gemini session id %q in transfer bundle", s.GeminiSessionID)
+		}
+	case "opencode":
+		if s.OpenCodeSessionID != "" && !ValidRemoteSessionID(s.OpenCodeSessionID) {
+			return fmt.Errorf("invalid OpenCode session id %q in transfer bundle", s.OpenCodeSessionID)
+		}
+	case "pi":
+		if bundle.PiSessionID != "" && !ValidRemoteSessionID(bundle.PiSessionID) {
+			return fmt.Errorf("invalid Pi session id %q in transfer bundle", bundle.PiSessionID)
+		}
+	}
+	expectedKind := transferArtifactKindForTool(canonical)
+	messageIDs := map[string]bool{}
+	for _, artifact := range bundle.Artifacts {
+		if artifact.Kind != "opencode" {
+			continue
+		}
+		if rel, err := cleanTransferRelPath(artifact.Path); err == nil {
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) == 3 && parts[0] == "message" && parts[1] == s.OpenCodeSessionID && strings.HasSuffix(parts[2], ".json") {
+				messageIDs[strings.TrimSuffix(parts[2], ".json")] = true
+			}
+		}
+	}
+	for _, artifact := range bundle.Artifacts {
+		switch artifact.Kind {
+		case "claude", "codex", "gemini", "pi", "opencode":
+		default:
+			return fmt.Errorf("unsupported transfer artifact kind %q", artifact.Kind)
+		}
+		rel, err := cleanTransferRelPath(artifact.Path)
+		if err != nil {
+			return fmt.Errorf("invalid transfer artifact path %q: %w", artifact.Path, err)
+		}
+		if expectedKind == "" || artifact.Kind != expectedKind {
+			return fmt.Errorf("transfer artifact kind %q is not valid for tool %q", artifact.Kind, canonical)
+		}
+		if err := validateTransferArtifactPath(artifact.Kind, filepath.ToSlash(rel), s, bundle.PiSessionID, messageIDs); err != nil {
+			return fmt.Errorf("invalid %s transfer artifact path %q: %w", artifact.Kind, artifact.Path, err)
+		}
+	}
+	return nil
+}
+
+func validateTransferArtifactPath(kind, rel string, s *InstanceData, piID string, messageIDs map[string]bool) error {
+	parts := strings.Split(rel, "/")
+	switch kind {
+	case "claude":
+		if s.ClaudeSessionID == "" {
+			return fmt.Errorf("Claude transcript has no bound session id")
+		}
+		if rel == s.ClaudeSessionID+".jsonl" || (len(parts) > 1 && parts[0] == s.ClaudeSessionID) {
+			return nil
+		}
+		return fmt.Errorf("path is outside the bound Claude conversation")
+	case "codex":
+		if s.CodexSessionID == "" {
+			return fmt.Errorf("Codex rollout has no bound session id")
+		}
+		if !strings.HasPrefix(rel, "sessions/") || !strings.HasSuffix(parts[len(parts)-1], "-"+s.CodexSessionID+".jsonl") {
+			return fmt.Errorf("path is outside the bound Codex rollout")
+		}
+		return nil
+	case "gemini":
+		if s.GeminiSessionID == "" {
+			return fmt.Errorf("Gemini chat has no bound session id")
+		}
+		if len(parts) != 1 || !strings.HasSuffix(parts[0], ".json") {
+			return fmt.Errorf("path is outside the bound Gemini chat")
+		}
+		if len(s.GeminiSessionID) >= 8 && !strings.Contains(parts[0], s.GeminiSessionID[:8]) {
+			return fmt.Errorf("path is outside the bound Gemini chat")
+		}
+		return nil
+	case "pi":
+		if piID == "" {
+			return fmt.Errorf("Pi transcript has no bound session id")
+		}
+		if len(parts) != 1 || !strings.HasSuffix(parts[0], ".jsonl") {
+			return fmt.Errorf("path is outside the bound Pi transcript")
+		}
+		return nil
+	case "opencode":
+		if s.OpenCodeSessionID == "" {
+			return fmt.Errorf("OpenCode transcript has no bound session id")
+		}
+		switch parts[0] {
+		case "session":
+			if len(parts) < 2 || parts[len(parts)-1] != s.OpenCodeSessionID+".json" {
+				return fmt.Errorf("path is outside the bound OpenCode session")
+			}
+		case "message":
+			if len(parts) != 3 || parts[1] != s.OpenCodeSessionID || !strings.HasSuffix(parts[2], ".json") {
+				return fmt.Errorf("path is outside the bound OpenCode messages")
+			}
+		case "part":
+			if len(parts) < 3 || !messageIDs[parts[1]] {
+				return fmt.Errorf("path is outside the bound OpenCode parts")
+			}
+		default:
+			return fmt.Errorf("path is outside the OpenCode storage layout")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported artifact kind %q", kind)
+	}
+}
+
+// --- SSHRunner transport ---
+
+const sessionTransferTimeout = 5 * time.Minute
+
+type remoteTransferFailure struct {
+	Success  bool   `json:"success"`
+	Error    string `json:"error"`
+	Code     string `json:"code"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Tool     string `json:"tool"`
+	Status   string `json:"status"`
+	Running  bool   `json:"running"`
+	Busy     bool   `json:"busy"`
+	Activity string `json:"activity"`
+}
+
+func (r *SSHRunner) transferCommandError(output []byte, err error) error {
+	trimmed := bytes.TrimSpace(output)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var failure remoteTransferFailure
+		if json.Unmarshal(trimmed, &failure) == nil && !failure.Success {
+			if failure.Code == "SESSION_BUSY" {
+				return &TransferBusyError{Info: SessionTransferInfo{
+					ID: failure.ID, Title: termtext.CleanField(failure.Title), Tool: failure.Tool,
+					Status: failure.Status, Running: failure.Running, Busy: failure.Busy, Activity: failure.Activity,
+				}}
+			}
+			message := termtext.CleanLines(failure.Error)
+			if message != "" {
+				err = errors.New(message)
+			}
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	var busy *TransferBusyError
+	if errors.As(err, &busy) {
+		return busy
+	}
+	text := err.Error()
+	if strings.Contains(text, "unknown session command: transfer") {
+		return fmt.Errorf("remote %s does not support moving sessions; update it with 'agent-deck remote update %s'", r.name, r.name)
+	}
+	return err
+}
+
+func decodeTransferJSON(output []byte, out interface{}) error {
+	trimmed := bytes.TrimSpace(output)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("empty answer from remote")
+	}
+	if err := json.Unmarshal(trimmed, out); err != nil {
+		return fmt.Errorf("invalid JSON answer: %w", err)
+	}
+	return nil
+}
+
+// TransferInfo asks the remote deck about one of its sessions before a move.
+func (r *SSHRunner) TransferInfo(ctx context.Context, ref string) (*SessionTransferInfo, error) {
+	output, err := r.Run(ctx, "session", "transfer-info", ref, "--json")
+	if err != nil {
+		return nil, r.transferCommandError(output, err)
+	}
+	var info SessionTransferInfo
+	if err := decodeTransferJSON(output, &info); err != nil {
+		return nil, r.transferCommandError(output, fmt.Errorf("remote transfer-info: %w", err))
+	}
+	if info.ID != "" {
+		if err := checkRemoteID("session id", info.ID); err != nil {
+			return nil, fmt.Errorf("remote transfer-info: %w", err)
+		}
+	}
+	info.Title = termtext.CleanField(info.Title)
+	info.ProjectPath = termtext.CleanField(info.ProjectPath)
+	info.GroupPath = termtext.CleanField(info.GroupPath)
+	info.Tool = termtext.CleanField(info.Tool)
+	return &info, nil
+}
+
+// TransferPreflight asks the remote deck to validate a move's metadata before
+// the source is stopped.
+func (r *SSHRunner) TransferPreflight(ctx context.Context, preflight *SessionTransferPreflight) (*SessionTransferPreflightResult, error) {
+	payload, err := json.Marshal(preflight)
+	if err != nil {
+		return nil, fmt.Errorf("encode session transfer preflight: %w", err)
+	}
+	output, err := r.runWithStdinForLimit(ctx, 30*time.Second, payload, 1<<20, "session", "transfer-preflight", "--json")
+	if err != nil {
+		return nil, r.transferCommandError(output, err)
+	}
+	var result SessionTransferPreflightResult
+	if err := decodeTransferJSON(output, &result); err != nil {
+		return nil, r.transferCommandError(output, fmt.Errorf("remote transfer-preflight: %w", err))
+	}
+	return &result, nil
+}
+
+// TransferStatus queries the remote deck for a transfer id's committed row.
+func (r *SSHRunner) TransferStatus(ctx context.Context, transferID, sessionID string) (*SessionTransferStatusResult, error) {
+	output, err := r.Run(ctx, "session", "transfer-status", transferID, sessionID, "--json")
+	if err != nil {
+		return nil, r.transferCommandError(output, err)
+	}
+	var result SessionTransferStatusResult
+	if err := decodeTransferJSON(output, &result); err != nil {
+		return nil, r.transferCommandError(output, fmt.Errorf("remote transfer-status: %w", err))
+	}
+	if result.Found {
+		if err := checkRemoteID("session id", result.ID); err != nil {
+			return nil, fmt.Errorf("remote transfer-status: %w", err)
+		}
+		if err := validateTransferID(result.TransferID); err != nil {
+			return nil, fmt.Errorf("remote transfer-status: %w", err)
+		}
+		result.Title = termtext.CleanField(result.Title)
+	}
+	return &result, nil
+}
+
+// ExportSessionTransfer runs the remote's session transfer-export and decodes
+// the bundle. It uses a one-shot SSH exec because the bundle can exceed the
+// persistent channel's frame limit, and caps the answer size locally.
+func (r *SSHRunner) ExportSessionTransfer(ctx context.Context, ref string, opts TransferExportOptions) (*SessionTransferBundle, error) {
+	args := []string{"session", "transfer-export", ref, "--json"}
+	if opts.TransferID != "" {
+		args = append(args, "--transfer-id", opts.TransferID)
+	}
+	if opts.Stop {
+		args = append(args, "--stop")
+	}
+	if opts.CancelBusy {
+		args = append(args, "--cancel-busy")
+	}
+	output, err := r.runWithStdinForLimit(ctx, sessionTransferTimeout, nil, maxTransferBundleBytes, args...)
+	if err != nil {
+		return nil, r.transferCommandError(output, err)
+	}
+	if int64(len(output)) > maxTransferBundleBytes {
+		return nil, fmt.Errorf("remote transfer-export answer exceeds %d bytes", maxTransferBundleBytes)
+	}
+	var bundle SessionTransferBundle
+	if err := decodeTransferJSON(output, &bundle); err != nil {
+		return nil, r.transferCommandError(output, fmt.Errorf("remote transfer-export: %w", err))
+	}
+	if err := validateSessionTransferBundle(&bundle); err != nil {
+		return nil, fmt.Errorf("remote transfer-export: %w", err)
+	}
+	if opts.ExpectedID != "" && bundle.Session != nil && bundle.Session.ID != opts.ExpectedID {
+		return nil, fmt.Errorf("remote transfer-export returned session %q, expected %q", bundle.Session.ID, opts.ExpectedID)
+	}
+	if opts.TransferID != "" && bundle.TransferID != opts.TransferID {
+		return nil, fmt.Errorf("remote transfer-export returned transfer %q, expected %q", bundle.TransferID, opts.TransferID)
+	}
+	return &bundle, nil
+}
+
+// ImportSessionTransfer sends a bundle to the remote's session
+// transfer-import over stdin.
+func (r *SSHRunner) ImportSessionTransfer(ctx context.Context, bundle *SessionTransferBundle) (*SessionTransferResult, error) {
+	if bundle == nil || bundle.Session == nil {
+		return nil, fmt.Errorf("encode session transfer bundle: empty bundle")
+	}
+	payload, err := json.Marshal(bundle)
+	if err != nil {
+		return nil, fmt.Errorf("encode session transfer bundle: %w", err)
+	}
+	output, err := r.runWithStdinForLimit(ctx, sessionTransferTimeout, payload, 1<<20, "session", "transfer-import", "--json")
+	if err != nil {
+		return nil, r.transferCommandError(output, err)
+	}
+	var result SessionTransferResult
+	if err := decodeTransferJSON(output, &result); err != nil {
+		return nil, r.transferCommandError(output, fmt.Errorf("remote transfer-import: %w", err))
+	}
+	if !result.Success {
+		return nil, fmt.Errorf("remote transfer-import did not confirm the imported session")
+	}
+	if err := checkRemoteID("session id", result.ID); err != nil {
+		return nil, fmt.Errorf("remote transfer-import: %w", err)
+	}
+	if result.ID != bundle.Session.ID {
+		return nil, fmt.Errorf("remote transfer-import acknowledged session %q, expected %q", result.ID, bundle.Session.ID)
+	}
+	result.Title = termtext.CleanField(result.Title)
+	return &result, nil
+}
