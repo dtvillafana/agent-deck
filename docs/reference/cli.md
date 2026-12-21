@@ -5416,7 +5416,7 @@ Options:
 ## agent-deck session transfer-cleanup
 
 ```text
-Usage: agent-deck session transfer-cleanup <session-id> <transfer-id> <source-generation> [options]
+Usage: agent-deck session transfer-cleanup <session-id> <transfer-id> <source-generation|--restore> [options]
 
 Remove a transferred source row if it is still the same stopped source generation.
 
@@ -5426,6 +5426,8 @@ Options:
   -q	Minimal output (short)
   -quiet
     	Minimal output
+  -restore
+    	Restart the source stopped by this failed transfer instead of deleting it (omit generation)
 ```
 
 ## agent-deck session transfer-export
