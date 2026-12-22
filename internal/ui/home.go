@@ -2547,6 +2547,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		h.todosPanel.SetSize(msg.Width, msg.Height)
 		h.remoteChatView.SetSize(msg.Width, msg.Height)
+		h.sessionPickerDialog.SetSize(msg.Width, msg.Height)
 		if h.triggersPanel != nil {
 			h.triggersPanel.SetSize(msg.Width, msg.Height)
 		}
@@ -4527,6 +4528,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case promptDeliveryMsg:
 		if msg.err != nil {
 			h.setError(msg.err)
+		} else if msg.notice != "" {
+			h.setNotice("%s", msg.notice)
 		}
 		return h, nil
 
