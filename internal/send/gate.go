@@ -1064,7 +1064,9 @@ func (g *GatedPane) SendDraft(content string) error {
 	return g.SendDraftChecked(content, nil)
 }
 
-// SendDraftChecked is SendDraft behind the caller's before hook too.
+// SendDraftChecked is SendDraft behind the caller's before hook too. Right
+// before paste-buffer runs on the pinned pane, it also proves the pane's live
+// foreground process group is the expected agent (and not a shell or proxy).
 func (g *GatedPane) SendDraftChecked(content string, before func() error) error {
 	t, err := g.transport()
 	if err != nil {
@@ -1077,7 +1079,18 @@ func (g *GatedPane) SendDraftChecked(content string, before func() error) error 
 				return err
 			}
 		}
-		return g.judge(t, stageType)
+		if err := g.judge(t, stageType); err != nil {
+			return err
+		}
+		if fg, ok := t.(interface{ VerifyDraftForegroundAgent(string) error }); ok {
+			if err := fg.VerifyDraftForegroundAgent(g.tool); err != nil {
+				g.mu.Lock()
+				g.typed = 0
+				g.mu.Unlock()
+				return &InputBoundaryError{Typed: false, Reason: err.Error()}
+			}
+		}
+		return nil
 	})
 }
 
