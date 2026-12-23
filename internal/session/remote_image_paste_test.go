@@ -35,8 +35,9 @@ const (
 	shellPane        = "user@box:~/work$ ls\nREADME.md  main.go\nuser@box:~/work$ \n"
 	claudeDialogPane = "⏺ Bash(rm -rf build)\n\n" +
 		"╭──────────────────────────────╮\n│ Do you want to proceed?      │\n│ ❯ 1. Yes                     │\n│   2. No                      │\n╰──────────────────────────────╯\n"
-	openCodeDraftPane = "  ┃  Existing draft\n  ┃\n  ┃  Build · Big Pickle OpenCode\n" +
-		"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  ~/work    shift+tab agents  ctrl+p commands\n\n"
+	openCodeDraftFrame = "  ┃  Existing draft\n  ┃\n  ┃  Build · Big Pickle OpenCode\n" +
+		"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+	openCodeDraftPane = openCodeDraftFrame + "  ~/work    shift+tab agents  ctrl+p commands\n\n"
 )
 
 type pasteRecorder struct {
@@ -138,12 +139,17 @@ func TestRemoteImagePaste_CtrlVWithAnImageUploadsAndTypesTheHostPath(t *testing.
 }
 
 func TestRemoteImagePaste_OpenCodeDraft(t *testing.T) {
-	for _, tool := range []string{"opencode", "opencode2"} {
-		t.Run(tool, func(t *testing.T) {
+	for _, tc := range []struct{ name, tool, pane string }{
+		{"opencode", "opencode", openCodeDraftPane},
+		{"opencode2", "opencode2", openCodeDraftPane},
+		{"busy", "opencode", openCodeDraftFrame + "  ■■■⬝⬝ esc interrupt  44%  ctrl+p commands\n"},
+		{"armed interrupt", "opencode2", openCodeDraftFrame + "  esc again to interrupt\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			rec := &pasteRecorder{}
 			// OpenCode requires a bracketed paste even if we didn't observe
 			// the remote terminal enabling bracketed mode.
-			input := sshAttachInput{writer: rec, paste: newTestPasteOn(rec, pngBytes, nil, tool, openCodeDraftPane, nil, false)}
+			input := sshAttachInput{writer: rec, paste: newTestPasteOn(rec, pngBytes, nil, tc.tool, tc.pane, nil, false)}
 			const textPaste = "\x1b[200~text to keep\x1b[201~"
 			for _, chunk := range []string{textPaste, "\x16"} {
 				if detached, err := input.forward([]byte(chunk)); detached || err != nil {
@@ -321,6 +327,9 @@ func TestRemoteImagePaste_EditorsShellsAndDialogsKeepCtrlV(t *testing.T) {
 		{"Codex (no @path)", "codex", claudeComposerPane, nil},
 		{"Claude's permission dialog", "claude", claudeDialogPane, nil},
 		{"shell in an OpenCode session", "opencode", shellPane, nil},
+		{"OpenCode shell mode", "opencode", openCodeDraftFrame + "  esc exit shell mode\n", nil},
+		{"OpenCode busy without frame", "opencode", "  ■■■⬝⬝ esc interrupt\n", nil},
+		{"OpenCode dialog while busy", "opencode2", "  Commands                  esc\n" + openCodeDraftFrame + "  esc interrupt\n", nil},
 		{"OpenCode command palette", "opencode2", "                       Commands                  esc\n" + openCodeDraftPane, nil},
 		{"the pane cannot be read", "claude", "", errors.New("ssh: timeout")},
 		{"an empty pane", "claude", "", nil},
