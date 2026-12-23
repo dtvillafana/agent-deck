@@ -94,7 +94,7 @@ func (h *SSHPasteHint) check() {
 	if clip := h.readImage(); len(clip.data) > 0 || clip.tooLarge || clip.timedOut {
 		return // an image is (or most likely is) on this box's clipboard: Claude here reads it
 	}
-	if !tmux.AgentComposerVisible(h.agent, h.pane()) {
+	if !tmux.ImagePasteTargetVisible(h.agent, h.pane()) {
 		return // an editor, a shell or a dialog: Ctrl+V was not an image paste
 	}
 	h.noticeMu.Lock()
