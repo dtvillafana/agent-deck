@@ -248,21 +248,21 @@ esac
 	}
 }
 
-// A host that installs only the opencode2 launcher, with no [opencode] command,
-// can receive a native chat, and the moved row keeps that launcher.
+// The destination runs its configured [opencode] command and nothing else, the
+// moved row keeps it, and a refusal names it.
 func TestSessionTransferOpenCodeDestinationLauncher(t *testing.T) {
 	const v1, v2 = "1.14.3", "opencode v2.6.7"
 	for _, tc := range []struct {
 		name       string
 		binaries   map[string]string
 		configured string
-		want       string // empty: the move is refused
+		want       string // the launcher used, or named in the refusal
+		refused    bool
 	}{
-		{"only opencode2", map[string]string{"opencode2": v2}, "", "opencode2"},
-		{"opencode is 1.x", map[string]string{"opencode": v1, "opencode2": v2}, "", "opencode2"},
-		{"opencode is 2.x", map[string]string{"opencode": v2, "opencode2": v2}, "", "opencode"},
-		{"configured command wins", map[string]string{"custom": v1, "opencode2": v2}, "custom", ""},
-		{"no OpenCode 2", map[string]string{"opencode": v1}, "", ""},
+		{"configured command", map[string]string{"opencode2": v2}, "opencode2", "opencode2", false},
+		{"default command", map[string]string{"opencode": v2}, "", "opencode", false},
+		{"other launchers are not guessed", map[string]string{"opencode2": v2}, "", "opencode", true},
+		{"configured command is 1.x", map[string]string{"custom": v1, "opencode": v2}, "custom", "custom", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -306,9 +306,9 @@ esac
 				TransferID: testTransferID, SessionID: inst.ID, Title: inst.Title,
 				ProjectPath: project, Tool: inst.Tool, ArtifactCount: 1, OpenCodeExport: true,
 			})
-			if tc.want == "" {
-				if err == nil || !strings.Contains(err.Error(), "needs OpenCode 2") {
-					t.Fatalf("preflight = %v, want an OpenCode 2 refusal", err)
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), strconv.Quote(tc.want)) || !strings.Contains(err.Error(), "[opencode] command") {
+					t.Fatalf("preflight = %v, want a refusal naming %q and the setting", err, tc.want)
 				}
 				return
 			}

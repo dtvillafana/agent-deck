@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/asheshgoplani/agent-deck/internal/agentpaths"
@@ -34,29 +33,11 @@ func supportsOpenCodeTransfer(inst *Instance) bool {
 	return ok && major >= 2
 }
 
-// openCodeTransferCommand returns the local launcher that can receive a native
-// chat. [opencode] command always wins. Without one, a host whose `opencode` is
-// missing or 1.x uses the opencode2 launcher if it is installed. The choice
-// never comes from the bundle.
-func openCodeTransferCommand() (string, error) {
-	command := GetToolCommand("opencode")
-	candidates := []string{command}
-	if cfg, _ := LoadUserConfig(); cfg == nil || strings.TrimSpace(cfg.OpenCode.Command) == "" {
-		candidates = append(candidates, "opencode2")
-	}
-	for _, candidate := range candidates {
-		if supportsOpenCodeTransfer(&Instance{Tool: "opencode", Command: candidate}) {
-			return candidate, nil
-		}
-	}
-	return "", fmt.Errorf("the destination needs OpenCode 2 to import this chat: no working OpenCode 2 found as %s (set [opencode] command in its config.toml)",
-		strings.Join(candidates, " or "))
-}
-
-func hasOpenCodeTransferExport(bundle *SessionTransferBundle) bool {
-	return slices.ContainsFunc(bundle.Artifacts, func(a SessionTransferArtifact) bool {
-		return a.Kind == openCodeExportArtifact
-	})
+// errOpenCodeTransferUnsupported names the launcher this host is configured to
+// use, so a missing or 1.x binary points at the setting to change.
+func errOpenCodeTransferUnsupported() error {
+	return fmt.Errorf("the destination needs OpenCode 2 to import this chat, but its OpenCode command %q is missing or not version 2 (set [opencode] command in its config.toml)",
+		GetToolCommand("opencode"))
 }
 
 func openCodeTransferTempRoot() (string, error) {
@@ -176,7 +157,7 @@ func (w *transferArtifactInstaller) importOpenCodeTransfer(inst *Instance, data 
 		return err
 	}
 	if !supportsOpenCodeTransfer(inst) {
-		return fmt.Errorf("the destination needs OpenCode 2 to import this chat")
+		return errOpenCodeTransferUnsupported()
 	}
 	// OpenCode applies imported session permissions and requires imported
 	// parents to exist. Use the destination's permissions and move the selected
