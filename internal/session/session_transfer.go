@@ -951,7 +951,7 @@ func PreflightSessionTransferImport(storage *Storage, preflight *SessionTransfer
 			return nil, err
 		}
 		if tool != "opencode" || !supportsOpenCodeTransfer(&Instance{Tool: tool, Command: GetToolCommand(tool)}) {
-			return nil, fmt.Errorf("the destination needs OpenCode 2 to import this chat")
+			return nil, errOpenCodeTransferUnsupported()
 		}
 		result.OpenCodeExport = true
 	}

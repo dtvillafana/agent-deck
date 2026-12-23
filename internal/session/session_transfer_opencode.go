@@ -33,6 +33,13 @@ func supportsOpenCodeTransfer(inst *Instance) bool {
 	return ok && major >= 2
 }
 
+// errOpenCodeTransferUnsupported names the launcher this host is configured to
+// use, so a missing or 1.x binary points at the setting to change.
+func errOpenCodeTransferUnsupported() error {
+	return fmt.Errorf("the destination needs OpenCode 2 to import this chat, but its OpenCode command %q is missing or not version 2 (set [opencode] command in its config.toml)",
+		GetToolCommand("opencode"))
+}
+
 func openCodeTransferTempRoot() (string, error) {
 	dir, err := agentpaths.DataDir()
 	if err != nil {
@@ -150,7 +157,7 @@ func (w *transferArtifactInstaller) importOpenCodeTransfer(inst *Instance, data 
 		return err
 	}
 	if !supportsOpenCodeTransfer(inst) {
-		return fmt.Errorf("the destination needs OpenCode 2 to import this chat")
+		return errOpenCodeTransferUnsupported()
 	}
 	// OpenCode applies imported session permissions and requires imported
 	// parents to exist. Use the destination's permissions and move the selected
