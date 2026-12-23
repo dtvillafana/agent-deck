@@ -950,8 +950,11 @@ func PreflightSessionTransferImport(storage *Storage, preflight *SessionTransfer
 		if _, err := trustedOpenCodeTransferProject(preflight.ProjectPath); err != nil {
 			return nil, err
 		}
-		if tool != "opencode" || !supportsOpenCodeTransfer(&Instance{Tool: tool, Command: GetToolCommand(tool)}) {
-			return nil, fmt.Errorf("the destination needs OpenCode 2 to import this chat")
+		if tool != "opencode" {
+			return nil, fmt.Errorf("a native OpenCode chat cannot be imported into a %s session", tool)
+		}
+		if _, err := openCodeTransferCommand(); err != nil {
+			return nil, err
 		}
 		result.OpenCodeExport = true
 	}
@@ -1140,6 +1143,14 @@ func ImportSessionTransferBundle(storage *Storage, bundle *SessionTransferBundle
 	}
 	if err := validateTransferDestinationProject(data.ProjectPath); err != nil {
 		return nil, err
+	}
+	if data.Tool == "opencode" && hasOpenCodeTransferExport(bundle) {
+		if _, err := trustedOpenCodeTransferProject(data.ProjectPath); err != nil {
+			return nil, err
+		}
+		if data.Command, err = openCodeTransferCommand(); err != nil {
+			return nil, err
+		}
 	}
 
 	storageData := &StorageData{Instances: []*InstanceData{data}}
