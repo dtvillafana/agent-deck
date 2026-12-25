@@ -7,6 +7,7 @@ revoke  Invalidate pending approvals, credentials and Routine access.
 
 Serve options:
   --agents         Comma-separated approved agent names for writes
+  --all-projects   Allow writes in all current and future local project directories (exclusive with --project) (default false)
   --port           Loopback port for MCP and OAuth only (default 8421)
   --project        Exact absolute project directory for writes (repeatable)
   --routine-file   Private JSON file with Grok Routine url and key; enables session notifications

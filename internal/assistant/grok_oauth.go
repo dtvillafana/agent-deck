@@ -282,6 +282,9 @@ func (g *GrokServer) authorize(w http.ResponseWriter, r *http.Request) {
 		view := map[string]any{"Issuer": g.policy.Issuer, "Profile": g.policy.Profile, "Scopes": ScopeList(scopes), "Redirect": redirect, "Routine": g.policy.Routine}
 		if HasScope(scopes, ScopeSend) || HasScope(scopes, ScopeLaunch) {
 			view["Agents"], view["Projects"] = g.policy.Agents, g.policy.Projects
+			if g.policy.AllProjects {
+				view["Projects"] = "all current and future local projects, including your home directory"
+			}
 		}
 		_ = approvalPage.Execute(w, view)
 		return

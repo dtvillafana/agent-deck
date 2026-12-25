@@ -46,7 +46,11 @@ func (p GrokPolicy) tools(rec Record) []Tool {
 			required := append(t.InputSchema["required"].([]string), "instance")
 			if t.Name == ToolLaunchSession {
 				props["tool"] = map[string]any{"type": "string", "enum": p.Agents}
-				props["path"] = map[string]any{"type": "string", "enum": p.Projects}
+				if p.AllProjects {
+					props["path"] = strProp("Absolute canonical path of an existing local project directory other than the filesystem root")
+				} else {
+					props["path"] = map[string]any{"type": "string", "enum": p.Projects}
+				}
 				required = append(required, "tool")
 				t.Description = "Launch an approved agent in an approved project for a task authorized by the owner. Check list_sessions before retrying."
 			} else {
@@ -69,6 +73,11 @@ type grokTarget struct {
 	ID               string
 	Profile          string
 	Agents, Projects []string
+	AllProjects      bool
+}
+
+func (t grokTarget) allows(agent, path string) bool {
+	return slices.Contains(t.Agents, agent) && (t.AllProjects || slices.Contains(t.Projects, path)) && canonicalProject(path)
 }
 
 func (p GrokPolicy) guard(ctx context.Context, t Tool, a toolArgs) (context.Context, error) {
@@ -93,16 +102,17 @@ func (p GrokPolicy) guard(ctx context.Context, t Tool, a toolArgs) (context.Cont
 				return ctx, errors.New("slash and shell commands are disabled")
 			}
 		}
-		target.Agents, target.Projects = p.Agents, p.Projects
+		target.Agents, target.Projects, target.AllProjects = p.Agents, p.Projects, p.AllProjects
 	}
 	switch t.Name {
 	case ToolLaunchSession:
 		agent, _ := a.str("tool")
 		path, _ := a.str("path")
-		if !slices.Contains(p.Agents, agent) || !slices.Contains(p.Projects, path) || !canonicalProject(path) {
+		if !target.allows(agent, path) {
 			return ctx, errors.New("select an approved agent and project from whoami")
 		}
-		target.Agents, target.Projects = []string{agent}, []string{path}
+		// Even a broad grant must launch exactly what the caller requested.
+		target = grokTarget{Profile: p.Profile, Agents: []string{agent}, Projects: []string{path}}
 	case ToolSendMessage, ToolReadOutput, ToolSessionStatus:
 		id, err := sessionRef(a)
 		if err != nil || !session.ValidRemoteSessionID(id) {
@@ -133,7 +143,7 @@ func CheckGrokTarget(profile string, inst *session.Instance, write, launch bool)
 		return errors.New("Grok Bot requires an exact local session in the paired profile")
 	}
 	if write && (inst.IsArchived() || inst.IsConductor || inst.ResolveConductorName() != "" || inst.SubcommandPassthrough ||
-		!slices.Contains(target.Agents, inst.Tool) || !slices.Contains(target.Projects, inst.ProjectPath) || !canonicalProject(inst.ProjectPath)) {
+		!target.allows(inst.Tool, inst.ProjectPath)) {
 		return errors.New("Grok Bot target is outside the approved agents or projects")
 	}
 	return nil

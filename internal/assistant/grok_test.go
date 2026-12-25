@@ -338,7 +338,7 @@ func TestGrokWritePolicy(t *testing.T) {
 		!slices.Contains(fx.last().args, "--no-wait") || fx.last().stdin != send["message"] || slices.Contains(fx.last().args, "--json") {
 		t.Fatal(r.Err, fx.last())
 	}
-	target, _ := json.Marshal(grokTarget{"s2", p.Profile, p.Agents, p.Projects})
+	target, _ := json.Marshal(grokTarget{ID: "s2", Profile: p.Profile, Agents: p.Agents, Projects: p.Projects})
 	for _, tc := range []struct {
 		id, agent, dir, ssh string
 		ok                  bool
@@ -351,6 +351,51 @@ func TestGrokWritePolicy(t *testing.T) {
 		if err := CheckGrokTarget(p.Profile, inst, true, false); (err == nil) != tc.ok {
 			t.Fatal(tc, err)
 		}
+	}
+}
+
+func TestGrokAllProjects(t *testing.T) {
+	p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Scopes: []Scope{ScopeRead, ScopeSend, ScopeLaunch}, Agents: LaunchTools, AllProjects: true}
+	if err := p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	project := t.TempDir() // Created after the policy was selected.
+	mixed := p
+	mixed.Projects = []string{project}
+	if mixed.validate() == nil {
+		t.Fatal("accepted ambiguous project policy")
+	}
+	rec := Record{Profile: p.Profile, Scopes: p.Scopes}
+	for _, tool := range p.tools(rec) {
+		if !tool.Write {
+			continue
+		}
+		launch := tool.Name == ToolLaunchSession
+		if launch {
+			props := tool.InputSchema["properties"].(map[string]any)
+			if _, ok := props["path"].(map[string]any)["enum"]; ok {
+				t.Fatal("launch path restricted to a static list")
+			}
+		}
+		a := toolArgs{"tool": "opencode", "path": project, "session": "s2", "message": "Review tests"}
+		ctx, err := p.guard(t.Context(), tool, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(agent, path string, want bool) {
+			t.Helper()
+			t.Setenv(GrokTargetEnv, ctx.Value(grokTargetKey{}).(string))
+			inst := &session.Instance{ID: "s2", ProjectPath: path, Tool: agent}
+			if err := CheckGrokTarget(p.Profile, inst, true, launch); (err == nil) != want {
+				t.Fatalf("%s %s %q: %v", tool.Name, agent, path, err)
+			}
+		}
+		check("opencode", project, true)
+		check("shell", project, false)
+		check("opencode", "/", false)
+		check("opencode", project+"/..", false)
+		check("opencode", t.TempDir(), !launch)
+		check("claude", project, !launch)
 	}
 }
 

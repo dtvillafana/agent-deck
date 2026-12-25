@@ -271,6 +271,7 @@ func (s *Service) Call(ctx context.Context, rec Record, name string, rawArgs jso
 			m["tools"] = names
 			if HasScope(rec.Scopes, ScopeSend) || HasScope(rec.Scopes, ScopeLaunch) {
 				m["agents"], m["projects"] = s.grok.Agents, s.grok.Projects
+				m["all_projects"] = s.grok.AllProjects
 			}
 		}
 		return Result{Data: m}

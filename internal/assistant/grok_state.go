@@ -22,12 +22,13 @@ import (
 // GrokPolicy is selected locally, never by a connector. Changing the policy
 // invalidates old grants even when the new policy is more permissive.
 type GrokPolicy struct {
-	Issuer   string
-	Profile  string
-	Scopes   []Scope
-	Agents   []string
-	Projects []string
-	Routine  bool
+	Issuer      string
+	Profile     string
+	Scopes      []Scope
+	Agents      []string
+	Projects    []string
+	AllProjects bool
+	Routine     bool
 }
 
 var tailnetIssuer = regexp.MustCompile(`^https://[a-z0-9][a-z0-9-]{0,62}\.[a-z0-9][a-z0-9-]{0,62}\.ts\.net$`)
@@ -44,8 +45,11 @@ func (p GrokPolicy) validate() error {
 			return fmt.Errorf("Grok Bot cannot have scope %q", s)
 		}
 	}
-	if (HasScope(p.Scopes, ScopeSend) || HasScope(p.Scopes, ScopeLaunch)) && (len(p.Agents) == 0 || len(p.Projects) == 0) {
-		return errors.New("writes require --agents and at least one --project")
+	if p.AllProjects && len(p.Projects) != 0 {
+		return errors.New("cannot combine --all-projects and --project")
+	}
+	if (HasScope(p.Scopes, ScopeSend) || HasScope(p.Scopes, ScopeLaunch)) && (len(p.Agents) == 0 || (!p.AllProjects && len(p.Projects) == 0)) {
+		return errors.New("writes require --agents and either --project or --all-projects")
 	}
 	for _, agent := range p.Agents {
 		if !slices.Contains(LaunchTools, agent) {
@@ -53,7 +57,7 @@ func (p GrokPolicy) validate() error {
 		}
 	}
 	for _, path := range p.Projects {
-		if !filepath.IsAbs(path) || filepath.Dir(path) == path || !canonicalProject(path) {
+		if !canonicalProject(path) {
 			return fmt.Errorf("use the absolute, canonical path of an existing project directory: %q", path)
 		}
 	}
@@ -61,6 +65,9 @@ func (p GrokPolicy) validate() error {
 }
 
 func canonicalProject(path string) bool {
+	if !filepath.IsAbs(path) || filepath.Dir(path) == path {
+		return false
+	}
 	actual, err := filepath.EvalSymlinks(path)
 	if err != nil || actual != path {
 		return false

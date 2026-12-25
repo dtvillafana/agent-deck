@@ -106,6 +106,14 @@ first. A task can cause the agent to execute code with its existing privileges.
 An allowlist cannot confine what a running agent does. Keep approval prompts
 enabled and grant writes only for trusted agents and projects.
 
+For profile-wide access, replace the `--project` arguments with `--all-projects`.
+This explicitly includes **current and future** local projects, even your home
+directory and new worktrees. Any Bot on the account could launch a listed agent
+in any existing canonical directory except the filesystem root. Keep `--agents`
+explicit. `whoami` reports `all_projects: true` for this grant. Changing the
+policy requires pairing again. Shell, conductor, archived, SSH and passthrough
+sessions remain ineligible for writes.
+
 - `send_message` takes the instance from `whoami`, a full local session ID and
   a message. It uses synchronous, prompt-guarded delivery. A refusal or an
   uncertain result needs inspection before any retry.

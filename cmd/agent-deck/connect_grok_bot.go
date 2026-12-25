@@ -26,6 +26,7 @@ func runGrokBot(profile string, args []string) error {
 	port := fs.Int("port", 8421, "Loopback port for MCP and OAuth only")
 	scopes := fs.String("scopes", "read", "Maximum permissions: read,send,launch (never approve)")
 	agents := fs.String("agents", "", "Comma-separated approved agent names for writes")
+	allProjects := fs.Bool("all-projects", false, "Allow writes in all current and future local project directories (exclusive with --project)")
 	var projects []string
 	fs.Func("project", "Exact absolute project directory for writes (repeatable)", func(path string) error { projects = append(projects, path); return nil })
 	routine := fs.String("routine-file", "", "Private JSON file with Grok Routine url and key; enables session notifications")
@@ -99,7 +100,7 @@ func runGrokBot(profile string, args []string) error {
 	if err != nil {
 		return err
 	}
-	policy := assistant.GrokPolicy{Issuer: *issuer, Profile: resolved, Scopes: allowed, Projects: projects}
+	policy := assistant.GrokPolicy{Issuer: *issuer, Profile: resolved, Scopes: allowed, Projects: projects, AllProjects: *allProjects}
 	if *agents != "" {
 		policy.Agents = strings.Split(*agents, ",")
 	}
