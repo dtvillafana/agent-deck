@@ -315,8 +315,9 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 		}
 		args := []string{"session", "send", "--json", "--message-file", "-", ref}
 		if s.grok != nil {
-			// Synchronous: never leave an unattended send queued behind a menu.
-			args = []string{"session", "send", "--require-input-prompt", "--no-tag", "--timeout", "30s", "--message-file", "-", ref}
+			// Skip the readiness wait so a menu is refused instead of waiting
+			// for the owner to clear it. Prompt checks and verification still run.
+			args = []string{"session", "send", "--no-wait", "--require-input-prompt", "--no-tag", "--timeout", "30s", "--message-file", "-", ref}
 		}
 		out, err := s.Exec.Run(ctx, rec.Profile, args, []byte(msg))
 		if err != nil {

@@ -301,7 +301,8 @@ func TestGrokWritePolicy(t *testing.T) {
 		t.Fatal(r.Err, fx.last())
 	}
 	send := map[string]string{"instance": p.instance(), "message": "Review the tests", "session": "s2"}
-	if r := call(ToolSendMessage, send); r.Err != nil || !slices.Contains(fx.last().args, "--require-input-prompt") || fx.last().stdin != send["message"] || slices.Contains(fx.last().args, "--json") {
+	if r := call(ToolSendMessage, send); r.Err != nil || !slices.Contains(fx.last().args, "--require-input-prompt") ||
+		!slices.Contains(fx.last().args, "--no-wait") || fx.last().stdin != send["message"] || slices.Contains(fx.last().args, "--json") {
 		t.Fatal(r.Err, fx.last())
 	}
 	target, _ := json.Marshal(grokTarget{"s2", p.Profile, p.Agents, p.Projects})
