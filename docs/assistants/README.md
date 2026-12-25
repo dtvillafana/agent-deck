@@ -1,8 +1,11 @@
 # Connect an assistant to agent-deck
 
 Let an outside assistant (Hermes, OpenClaw, Claude, Codex, Grok, a Slack or Telegram bot, any MCP or HTTP client) see your
-agent-deck sessions and, only if you allow it, drive them. Every way in ends in the same thing: one scoped token and the same
-seven tools. **Read-only by default.**
+agent-deck sessions and, only if you allow it, drive them. **Read-only by default.**
+
+Using **[Grok Bot](grok-bot.md)**? Follow its private Tailscale and OAuth setup instead of the shared-token instructions
+below. `connect grok-bot` has a dedicated listener, a smaller tool set and optional Routine notifications.
+The `grok` entry below is for the xAI Responses API.
 
 What scopes protect: they limit what the assistant can do through the agent-deck tools and routes. They are not a sandbox.
 An assistant on the same machine that can run shell commands can run `agent-deck` itself, and one that can reach a web

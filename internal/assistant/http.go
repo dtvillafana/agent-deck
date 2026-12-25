@@ -160,12 +160,16 @@ func (h *HTTPHandler) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, _ := RequestBearerToken(r.Header)
+	h.mcp.serveJSON(w, r, func() (Record, error) { return h.svc.Authenticate(tok) })
+}
+
+func (h *MCPHandler) serveJSON(w http.ResponseWriter, r *http.Request, authenticate func() (Record, error)) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil || len(body) > maxBodyBytes {
 		writeErr(w, http.StatusRequestEntityTooLarge, &CallError{Code: CodeInvalid, Message: "request body too large or unreadable"})
 		return
 	}
-	resp := h.mcp.Handle(r.Context(), func() (string, error) { return tok, nil }, body)
+	resp := h.handle(r.Context(), authenticate, body)
 	if resp == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
