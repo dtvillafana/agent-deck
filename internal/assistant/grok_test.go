@@ -49,6 +49,39 @@ func grokRequest(h http.Handler, method, path, body, token string) *httptest.Res
 	return w
 }
 
+func TestGrokCloudRegistration(t *testing.T) {
+	g, _ := testGrok(t)
+	if _, err := g.State.Pair(); err != nil {
+		t.Fatal(err)
+	}
+	const web = "https://www.cursor.com/agents/mcp/oauth/callback"
+	const desktop = "http://localhost:8787/callback"
+	for _, redirects := range [][]string{
+		{desktop}, {web, desktop + "/extra"}, {web, "http://example.com/callback"},
+		{"https://other.example/callback", desktop},
+	} {
+		body, _ := json.Marshal(map[string][]string{"redirect_uris": redirects})
+		if w := grokRequest(g, "POST", "/register", string(body), ""); w.Code != 400 {
+			t.Fatalf("unexpected registration for %q: %d", redirects, w.Code)
+		}
+	}
+	w := grokRequest(g, "POST", "/register", `{"redirect_uris":["`+web+`","`+desktop+`"]}`, "")
+	var registered struct {
+		ID        string   `json:"client_id"`
+		Redirects []string `json:"redirect_uris"`
+	}
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &registered) != nil || !slices.Equal(registered.Redirects, []string{web}) {
+		t.Fatalf("expected only cloud callback, got %d %s", w.Code, w.Body)
+	}
+	for callback, want := range map[string]int{web: 200, desktop: 400} {
+		q := url.Values{"client_id": {registered.ID}, "redirect_uri": {callback}, "response_type": {"code"},
+			"code_challenge": {strings.Repeat("A", 43)}, "code_challenge_method": {"S256"}}
+		if w := grokRequest(g, "GET", "/authorize?"+q.Encode(), "", ""); w.Code != want {
+			t.Fatalf("authorizing %q: got %d, want %d", callback, w.Code, want)
+		}
+	}
+}
+
 func TestGrokReadOnlyPilot(t *testing.T) {
 	g, fx := testGrok(t)
 	for _, p := range []string{"/", "/connect", "/api/assistant/v1/sessions", "/terminal"} {

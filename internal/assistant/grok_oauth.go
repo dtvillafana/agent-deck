@@ -189,6 +189,13 @@ func (g *GrokServer) register(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, "invalid_client_metadata")
 		return
 	}
+	// Grok registers its desktop and cloud callbacks together. Grant only
+	// the HTTPS callback: localhost in the owner's browser is not the Bot.
+	const cloud = "https://www.cursor.com/agents/mcp/oauth/callback"
+	if len(client.Redirects) == 2 && slices.Contains(client.Redirects, cloud) &&
+		slices.Contains(client.Redirects, "http://localhost:8787/callback") {
+		client.Redirects = []string{cloud}
+	}
 	for _, s := range client.Redirects {
 		u, err := url.Parse(s)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(s, "#\\ \r\n\t") || len(s) > 1024 {
