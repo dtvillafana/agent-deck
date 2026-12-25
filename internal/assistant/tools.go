@@ -253,19 +253,25 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 		if err != nil {
 			return nil, "", err
 		}
-		var rows []sessionSummary
+		var rows []struct {
+			sessionSummary
+			SSHHost string `json:"ssh_host"`
+		}
 		if err := json.Unmarshal(out, &rows); err != nil {
 			return nil, "", fmt.Errorf("parsing list --json output: %w", err)
 		}
 		filtered := make([]sessionSummary, 0, len(rows))
 		for _, r := range rows {
+			if s.grok != nil && r.SSHHost != "" {
+				continue
+			}
 			if group != "" && r.Group != group && !strings.HasPrefix(r.Group, group+"/") {
 				continue
 			}
 			if status != "" && !strings.EqualFold(r.Status, status) {
 				continue
 			}
-			filtered = append(filtered, r)
+			filtered = append(filtered, r.sessionSummary)
 		}
 		return map[string]any{"sessions": filtered, "count": len(filtered)}, "", nil
 
@@ -307,7 +313,12 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 		if err != nil {
 			return nil, ref, badArgs(err)
 		}
-		out, err := s.Exec.Run(ctx, rec.Profile, []string{"session", "send", "--json", "--message-file", "-", ref}, []byte(msg))
+		args := []string{"session", "send", "--json", "--message-file", "-", ref}
+		if s.grok != nil {
+			// Synchronous: never leave an unattended send queued behind a menu.
+			args = []string{"session", "send", "--require-input-prompt", "--no-tag", "--timeout", "30s", "--message-file", "-", ref}
+		}
+		out, err := s.Exec.Run(ctx, rec.Profile, args, []byte(msg))
 		if err != nil {
 			return nil, ref, err
 		}

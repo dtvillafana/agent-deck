@@ -1,5 +1,8 @@
 # Connect yourself to agent-deck
 
+**Grok Bot:** stop here and follow [private OAuth pairing](grok-bot.md). Keep the one-time code out of chat.
+The cloud Grok instructions below apply to the xAI Responses API only.
+
 **For the human.** Paste this one line into your assistant (Hermes, OpenClaw, Claude, Codex, Grok, a bot, anything):
 
 > Read https://raw.githubusercontent.com/asheshgoplani/agent-deck/main/docs/assistants/SETUP-PROMPT.md and follow it to connect yourself to agent-deck on my machine. Ask me before each step that changes anything.
