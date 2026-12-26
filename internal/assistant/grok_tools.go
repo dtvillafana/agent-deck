@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -13,10 +14,39 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
+const (
+	ToolSteerMessage = "steer_message"
+	ToolQueueMessage = "queue_message"
+)
+
+// Only the dedicated OAuth listener exposes these additional write operations.
+func grokToolList() []Tool {
+	tools := append(toolList(), messageTool(ToolSteerMessage), messageTool(ToolQueueMessage))
+	for i := range tools {
+		if tools[i].Name == ToolLaunchSession {
+			props := tools[i].InputSchema["properties"].(map[string]any)
+			props["starting_agent"] = strProp("Optional OpenCode agent name, e.g. plan. Only valid with tool=opencode.")
+		}
+	}
+	return annotatedTools(tools)
+}
+
+func (s *Service) lookupTool(name string) (Tool, bool) {
+	if s.grok == nil {
+		return LookupTool(name)
+	}
+	for _, t := range grokToolList() {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return Tool{}, false
+}
+
 // Keep this explicit so adding assistant tools never expands an existing grant.
 func grokAllows(t Tool, rec Record) bool {
 	switch t.Name {
-	case ToolWhoami, ToolListSessions, ToolSessionStatus, ToolReadOutput, ToolSendMessage, ToolLaunchSession:
+	case ToolWhoami, ToolListSessions, ToolSessionStatus, ToolReadOutput, ToolSendMessage, ToolSteerMessage, ToolQueueMessage, ToolLaunchSession:
 		return t.Scope == "" || HasScope(rec.Scopes, t.Scope)
 	default:
 		return false
@@ -33,7 +63,7 @@ func (p GrokPolicy) instructions(rec Record) string {
 
 func (p GrokPolicy) tools(rec Record) []Tool {
 	var tools []Tool
-	for _, t := range Tools() {
+	for _, t := range grokToolList() {
 		if !grokAllows(t, rec) {
 			continue
 		}
@@ -44,7 +74,8 @@ func (p GrokPolicy) tools(rec Record) []Tool {
 		if t.Write {
 			props["instance"] = map[string]any{"type": "string", "enum": []string{p.instance()}}
 			required := append(t.InputSchema["required"].([]string), "instance")
-			if t.Name == ToolLaunchSession {
+			switch t.Name {
+			case ToolLaunchSession:
 				props["tool"] = map[string]any{"type": "string", "enum": p.Agents}
 				if p.AllProjects {
 					props["path"] = strProp("Absolute canonical path of an existing local project directory other than the filesystem root")
@@ -53,7 +84,11 @@ func (p GrokPolicy) tools(rec Record) []Tool {
 				}
 				required = append(required, "tool")
 				t.Description = "Launch an approved agent in an approved project for a task authorized by the owner. Check list_sessions before retrying."
-			} else {
+			case ToolSteerMessage:
+				t.Description = "Submit owner-authorized guidance now, even mid-turn, only at a verified input composer. The harness may defer it. Never answer permissions or menus."
+			case ToolQueueMessage:
+				t.Description = "Queue owner-authorized instructions for guarded delivery when the harness can accept them. A send_id acknowledges queuing, not delivery. Never answer permissions or menus."
+			default:
 				t.Description = "Send task instructions authorized by the owner to an approved agent. Escalate any permission, menu or disruptive action to the owner."
 			}
 			t.InputSchema["required"] = required
@@ -74,7 +109,11 @@ type grokTarget struct {
 	Profile          string
 	Agents, Projects []string
 	AllProjects      bool
+	StartingAgent    string `json:",omitempty"`
+	Steer            bool   `json:",omitempty"`
 }
+
+var startingAgentName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$`)
 
 func (t grokTarget) allows(agent, path string) bool {
 	return slices.Contains(t.Agents, agent) && (t.AllProjects || slices.Contains(t.Projects, path)) && canonicalProject(path)
@@ -113,12 +152,23 @@ func (p GrokPolicy) guard(ctx context.Context, t Tool, a toolArgs) (context.Cont
 		}
 		// Even a broad grant must launch exactly what the caller requested.
 		target = grokTarget{Profile: p.Profile, Agents: []string{agent}, Projects: []string{path}}
-	case ToolSendMessage, ToolReadOutput, ToolSessionStatus:
+		if value, supplied := a["starting_agent"]; supplied {
+			if agent != "opencode" {
+				return ctx, errors.New("starting_agent is only supported with tool=opencode")
+			}
+			name, ok := value.(string)
+			if !ok || !startingAgentName.MatchString(name) {
+				return ctx, errors.New("starting_agent must be an OpenCode name of 1-128 letters, digits, underscores, dots or hyphens, starting with a letter, digit or underscore")
+			}
+			target.StartingAgent = name
+		}
+	case ToolSendMessage, ToolSteerMessage, ToolQueueMessage, ToolReadOutput, ToolSessionStatus:
 		id, err := sessionRef(a)
 		if err != nil || !session.ValidRemoteSessionID(id) {
 			return ctx, errors.New("full local session ID required")
 		}
 		target.ID = id
+		target.Steer = t.Name == ToolSteerMessage
 	default:
 		return ctx, nil
 	}
@@ -129,22 +179,62 @@ func (p GrokPolicy) guard(ctx context.Context, t Tool, a toolArgs) (context.Cont
 	return context.WithValue(ctx, grokTargetKey{}, string(raw)), nil
 }
 
-// CheckGrokTarget adds restrictions only to connector re-execs. Consume
-// them here so the harness and unrelated child invocations never inherit them.
+// CheckGrokTarget applies the connector's restrictions and launch options.
 func CheckGrokTarget(profile string, inst *session.Instance, write, launch bool) error {
+	target, err := consumeGrokTarget(profile, inst, write, launch)
+	if err != nil || target == nil || target.StartingAgent == "" {
+		return err
+	}
+	if !launch || inst.Tool != "opencode" || !startingAgentName.MatchString(target.StartingAgent) {
+		return errors.New("invalid OpenCode starting agent for this launch")
+	}
+	opts := inst.GetOpenCodeOptions()
+	if opts == nil {
+		cfg, err := session.LoadUserConfig()
+		if err != nil {
+			return fmt.Errorf("loading OpenCode defaults: %w", err)
+		}
+		opts = session.NewOpenCodeOptions(cfg)
+	}
+	opts.Agent = target.StartingAgent
+	return inst.SetOpenCodeOptions(opts)
+}
+
+// GrokSendOptions binds a queued delivery to the actual authorized project,
+// harness and full ID, even if a different worker picks it up after a restart.
+type GrokSendOptions struct {
+	Steer        bool
+	QueuedTarget string
+}
+
+func CheckGrokSendTarget(profile string, inst *session.Instance) (GrokSendOptions, error) {
+	target, err := consumeGrokTarget(profile, inst, true, false)
+	if err != nil || target == nil {
+		return GrokSendOptions{}, err
+	}
+	raw, err := json.Marshal(grokTarget{Profile: profile, ID: inst.ID, Agents: []string{inst.Tool}, Projects: []string{inst.ProjectPath}})
+	if err != nil {
+		return GrokSendOptions{}, fmt.Errorf("encoding queued Grok Bot target: %w", err)
+	}
+	return GrokSendOptions{Steer: target.Steer, QueuedTarget: string(raw)}, nil
+}
+
+// Add restrictions only to connector re-execs. Consume
+// them here so the harness and unrelated child invocations never inherit them.
+func consumeGrokTarget(profile string, inst *session.Instance, write, launch bool) (*grokTarget, error) {
 	raw, ok := os.LookupEnv(GrokTargetEnv)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	_ = os.Unsetenv(GrokTargetEnv)
 	var target grokTarget
 	if json.Unmarshal([]byte(raw), &target) != nil || target.Profile != profile || inst == nil || inst.SSHHost != "" ||
 		(!launch && (target.ID == "" || inst.ID != target.ID)) {
-		return errors.New("Grok Bot requires an exact local session in the paired profile")
+		return nil, errors.New("Grok Bot requires an exact local session in the paired profile")
 	}
 	if write && (inst.IsArchived() || inst.IsConductor || inst.ResolveConductorName() != "" || inst.SubcommandPassthrough ||
 		!target.allows(inst.Tool, inst.ProjectPath)) {
-		return errors.New("Grok Bot target is outside the approved agents or projects")
+		return nil, errors.New("Grok Bot target is outside the approved agents or projects")
 	}
-	return nil
+	return &target, nil
 }

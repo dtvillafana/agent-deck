@@ -660,9 +660,43 @@ type GatedPane struct {
 
 	ompAtRest bool // no turn ran in Oh My Pi when typing began
 
-	entered     bool   // the message's Enter was handed to the pane; begin keeps it
-	enteredText string // that message
-	needsFrame  bool   // the message was changed for Claude's input box, see claudeBoxShown
+	entered       bool   // the message's Enter was handed to the pane; begin keeps it
+	enteredText   string // that message
+	needsFrame    bool   // the message was changed for Claude's input box, see claudeBoxShown
+	steerOpenCode bool
+}
+
+// AllowOpenCodeSteering opts this send into OpenCode's mid-turn composer.
+// Ordinary sends and readiness probes continue to require the idle footer.
+func (g *GatedPane) AllowOpenCodeSteering() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.steerOpenCode = g.tool == GateOpenCode || g.tool == "opencode2"
+}
+
+// OpenCodeSteerReady requires an empty composer even during a running turn.
+func OpenCodeSteerReady(content string) bool {
+	ok, _ := openCodeSteerTakes(content, nil, false)
+	return ok
+}
+
+func openCodeSteerTakes(content string, typed *ownText, enter bool) (bool, bool) {
+	box, ok := findInputBox(GateOpenCode, trimmedLines(content))
+	if !ok || !tmux.ImagePasteTargetVisible(GateOpenCode, content) {
+		return false, false
+	}
+	for _, row := range box.below {
+		if strings.Contains(strings.ToLower(row), "esc again to interrupt") {
+			return false, false
+		}
+	}
+	// Waive only the working state. Keep the normal dialog, draft and
+	// typed-text checks, including waiting for our paste before Enter.
+	box.working = false
+	if enter && typed != nil && box.isEmpty() {
+		return false, true
+	}
+	return box.takes(typed)
 }
 
 // patternAnchor is where a tool's prompt pattern matched before the
@@ -1235,6 +1269,9 @@ func (g *GatedPane) allows(raw, content string, stage gateStage) (ok, pending bo
 		return (g.tool != GateCustom && composerAtInput(g.tool, content, g.patterns, typed)) || g.anchorAllows(content), false
 	}
 	first := stage == stageType && g.typed == 0
+	if g.steerOpenCode {
+		return openCodeSteerTakes(content, typed, stage == stageEnter)
+	}
 	switch {
 	case g.hermes && g.tool == "hermes":
 		// SetHermes has checked the live state and the text in the box.

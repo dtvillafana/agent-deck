@@ -158,7 +158,7 @@ func (h *MCPHandler) dispatch(ctx context.Context, rec Record, req rpcRequest) (
 		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
 			return nil, &rpcError{codeInvalidParams, "tools/call needs params.name"}
 		}
-		if _, ok := LookupTool(p.Name); !ok {
+		if _, ok := h.svc.lookupTool(p.Name); !ok {
 			return nil, &rpcError{codeInvalidParams, "unknown tool: " + p.Name}
 		}
 		res := h.svc.Call(ctx, rec, p.Name, p.Arguments, h.transport)
