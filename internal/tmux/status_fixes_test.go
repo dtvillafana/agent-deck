@@ -821,6 +821,39 @@ func TestOpencodeBusyGuard_QuestionTool(t *testing.T) {
 	}
 }
 
+// Once a conversation has started, OpenCode 2 draws its empty composer as a bare
+// frame: no "Ask anything", no "press enter to send". Pane rows are from
+// opencode 2.6.7.
+func TestOpenCodePromptAtEmptyComposerFrame(t *testing.T) {
+	const (
+		turn   = "     No files were changed or overwritten.\n\n     Build · GPT-6.3 Astra · 11.2s · 125.1 tok/s\n\n"
+		empty  = "  ┃\n  ┃\n  ┃\n  ┃  Build · GPT-6.3 Astra OpenAI · high\n"
+		border = "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+		footer = "  ~/work:master      25.2K (6%) · 98% cache  ctrl+p commands\n"
+	)
+	tests := []struct {
+		name, content string
+		want          bool
+	}{
+		{"idle", turn + empty + border + footer, true},
+		{"idle with trailing blank rows", turn + empty + border + footer + "\n\n", true},
+		{"idle with ANSI styling", turn + strings.ReplaceAll(empty, "┃", "\x1b[38;2;245;189;230m┃\x1b[0m") + border + footer, true},
+		{"idle below a transcript block", "  ┃\n  ┃  $ git pull\n  ┃\n\n" + empty + border + footer, true},
+		{"idle below a progress bar", "     ████░░ 60%\n\n" + empty + border + footer, true},
+		{"operator draft", turn + "  ┃\n  ┃  half typed note\n  ┃\n  ┃  Build · GPT-6.3 Astra OpenAI · high\n" + border + footer, false},
+		{"busy", turn + empty + border + "  ⬝⬝■■■■⬝⬝  esc interrupt      ctrl+p commands\n", false},
+		{"dialog over the frame", "                Commands                       esc\n\n" + empty + border + footer, false},
+		{"exited to a shell", turn + empty + border + footer + "user@box:~/work$ \n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NewPromptDetector("opencode").HasPrompt(tt.content); got != tt.want {
+				t.Errorf("HasPrompt() = %v, want %v\nContent:\n%s", got, tt.want, tt.content)
+			}
+		})
+	}
+}
+
 // =============================================================================
 // BENCHMARKS: Status Detection Performance Baselines
 // =============================================================================

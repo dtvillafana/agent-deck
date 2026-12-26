@@ -50,6 +50,38 @@ func TestPromptGuardStopsBetweenBodyAndEnter(t *testing.T) {
 	}
 }
 
+// An OpenCode session past its first turn shows an empty composer frame without
+// a placeholder. A guarded send must type there, and only there.
+func TestPromptGuardAtOpenCodeComposer(t *testing.T) {
+	composer := func(draft, footer string) string {
+		return "     Build · GPT-6.3 Astra · 11.2s\n\n  ┃\n  ┃  " + draft + "\n  ┃\n  ┃  Build · GPT-6.3 Astra OpenAI · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  " + footer + "\n"
+	}
+	const idle = "~/work:master    25.2K (6%)  ctrl+p commands"
+	for _, tc := range []struct {
+		name, pane string
+		typed      int
+	}{
+		{"idle", composer("", idle), 1},
+		{"operator draft", composer("half typed operator note", idle), 0},
+		{"busy", composer("", "⬝⬝■■■■⬝⬝  esc interrupt"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pane := &mockSendRetryTarget{statuses: []string{"waiting"}, panes: []string{tc.pane}}
+			guard := &promptGuardTarget{sendRetryTarget: pane, tool: "opencode"}
+			err := guard.SendKeysAndEnter("hello")
+			if (err == nil) != (tc.typed > 0) || int(pane.sendKeysCalls) != tc.typed {
+				t.Fatalf("err=%v body=%d, want body=%d", err, pane.sendKeysCalls, tc.typed)
+			}
+			if tc.typed > 0 {
+				return
+			}
+			if delivery, reason := guard.refusal(); delivery != deliveryComposerBlocked || !strings.Contains(reason.Error(), "no keys typed") {
+				t.Fatalf("delivery=%q reason=%v", delivery, reason)
+			}
+		})
+	}
+}
+
 func TestPromptGuardDoesNotCallAbsentPromptAMenu(t *testing.T) {
 	guard := &promptGuardTarget{tool: "claude"}
 	if err := guard.check("Claude is starting", nil); err == nil {

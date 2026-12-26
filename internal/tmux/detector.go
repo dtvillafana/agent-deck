@@ -44,13 +44,15 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 		}
 		// Idle: check for opencode-specific prompt patterns
 		// "press enter to send" only appears when idle (help bar text)
-		// "Ask anything" is the input placeholder
+		// "Ask anything" is the input placeholder, drawn on the home screen only:
+		// once a conversation has started the empty composer is a bare frame.
 		return strings.Contains(content, "press enter to send") ||
 			strings.Contains(content, "Ask anything") ||
 			strings.Contains(content, "open code") ||
 			strings.Contains(content, "enter submit") ||
 			strings.Contains(content, "esc dismiss") ||
-			d.hasLineEndingWith(content, ">")
+			d.hasLineEndingWith(content, ">") ||
+			openCodeComposerEmpty(content)
 
 	case "gemini":
 		return d.hasGeminiPrompt(content)
@@ -1111,7 +1113,8 @@ func (d *PromptDetector) hasOpencodeBusyIndicator(content string) bool {
 	hasPromptIndicator := strings.Contains(content, "enter submit") ||
 		strings.Contains(content, "esc dismiss") ||
 		strings.Contains(content, "press enter to send") ||
-		strings.Contains(content, "Ask anything")
+		strings.Contains(content, "Ask anything") ||
+		openCodeComposerEmpty(content)
 	if !hasPromptIndicator {
 		pulseChars := []string{"█", "▓", "▒", "░"}
 		for _, ch := range pulseChars {
@@ -1329,6 +1332,33 @@ func hasOpenCodeComposer(content string) bool {
 		spines++
 	}
 	return spines >= 3
+}
+
+// openCodeComposerEmpty reports whether the composer is on screen and holds no
+// draft: every row above its last one ("Build · <model>") is a bare spine.
+// Text typed by automation would join a draft and submit both.
+func openCodeComposerEmpty(content string) bool {
+	content = StripANSI(content)
+	if !hasOpenCodeComposer(content) {
+		return false
+	}
+	lines := strings.Split(content, "\n")
+	border := len(lines) - 1
+	for border >= 0 && !openCodeFrameBorder(lines[border]) {
+		border--
+	}
+	// A blank row separates the composer from a transcript block above it,
+	// which draws the same spine.
+	for i := border - 2; i >= 0; i-- {
+		text, spine := strings.CutPrefix(strings.TrimSpace(lines[i]), "┃")
+		if !spine {
+			break
+		}
+		if strings.TrimSpace(text) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // openCodeFrameBorder matches the composer's bottom rule: a left spine and
