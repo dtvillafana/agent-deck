@@ -51,7 +51,7 @@ There is **no** stop, delete, restart or kill tool.
 | `read_output {session}` | read | the last answer of that session's agent |
 | `send_message {session, message}` | send | type a message into a session |
 | `approve {session, choice?}` | approve | answer the visible approval prompt |
-| `launch_session {path, title, tool?, message?}` | launch | start a new session |
+| `launch_session {path, title, tool?, group?, message?}` | launch | start a new session, optionally in a named group or subgroup |
 
 Read tools carry the MCP hint `readOnlyHint: true`, so clients such as Hermes and OpenClaw run them without asking and ask
 you before the others.
