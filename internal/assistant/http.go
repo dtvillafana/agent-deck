@@ -184,7 +184,7 @@ func (h *MCPHandler) serveJSON(w http.ResponseWriter, r *http.Request, authentic
 //
 //	GET  whoami                      -> whoami
 //	GET  sessions[?group=&status=]   -> list_sessions
-//	POST sessions {path,title,tool,message} -> launch_session
+//	POST sessions {path,title,tool,group,message} -> launch_session
 //	GET  sessions/{id}               -> session_status
 //	GET  sessions/{id}/output        -> read_output
 //	POST sessions/{id}/send {message}       -> send_message

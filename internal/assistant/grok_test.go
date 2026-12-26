@@ -354,6 +354,44 @@ func TestGrokWritePolicy(t *testing.T) {
 	}
 }
 
+func TestGrokLaunchGroup(t *testing.T) {
+	svc, fx := newTestService(t, DefaultLimits)
+	project := t.TempDir()
+	p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Scopes: []Scope{ScopeRead, ScopeLaunch}, Agents: []string{"codex"}, Projects: []string{project}}
+	g, err := NewGrokServer(svc, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{Name: "bot", Profile: p.Profile, Scopes: p.Scopes}
+	tools := p.tools(rec)
+	i := slices.IndexFunc(tools, func(tool Tool) bool { return tool.Name == ToolLaunchSession })
+	if i < 0 {
+		t.Fatal("missing launch_session")
+	}
+	schema := tools[i].InputSchema
+	props := schema["properties"].(map[string]any)
+	prop, _ := props["group"].(map[string]any)
+	if prop["type"] != "string" || slices.Contains(schema["required"].([]string), "group") {
+		t.Errorf("expected an optional string group: %v", schema)
+	}
+	for _, group := range []string{"", "grok-bot-managed", "My Team/reviews"} {
+		args := toolArgs{"instance": p.instance(), "tool": "codex", "path": project, "title": "next", "message": "Review tests"}
+		want := []string{"launch", "--json", "--no-parent", "-t", "next", "-c", "codex"}
+		if group != "" {
+			args["group"] = " " + group + " "
+			want = append(want, "--group", group)
+		}
+		want = append(want, "--message-file", "-", project)
+		raw, _ := json.Marshal(args)
+		if r := g.svc.Call(t.Context(), rec, ToolLaunchSession, raw, "grok-bot"); r.Err != nil {
+			t.Fatalf("group %q: %v", group, r.Err)
+		}
+		if got := fx.last(); !slices.Equal(got.args, want) || got.stdin != args["message"] {
+			t.Fatalf("group %q: got %+v, want %q with message on stdin", group, got, want)
+		}
+	}
+}
+
 func TestGrokAllProjects(t *testing.T) {
 	p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Scopes: []Scope{ScopeRead, ScopeSend, ScopeLaunch}, Agents: LaunchTools, AllProjects: true}
 	if err := p.validate(); err != nil {

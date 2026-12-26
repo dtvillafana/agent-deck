@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -115,6 +116,7 @@ func toolList() []Tool {
 				"path":    strProp("Absolute path of the project folder"),
 				"title":   strProp("Session title"),
 				"tool":    strProp("Agent to run: " + strings.Join(LaunchTools, ", ")),
+				"group":   strProp("Group name or slash-separated path (up to 200 bytes). Omit to use the normal launch default."),
 				"message": strProp("Optional first message"),
 			}, "path", "title"),
 			Scope: ScopeLaunch,
@@ -193,6 +195,32 @@ func sessionRef(a toolArgs) (string, error) {
 		return "", errors.New("session is too long")
 	}
 	return s, nil
+}
+
+// Leave group name resolution and creation to launch --group.
+func launchGroup(a toolArgs) (string, error) {
+	v, supplied := a["group"]
+	if !supplied {
+		return "", nil
+	}
+	group, ok := v.(string)
+	if !ok {
+		return "", errors.New("group must be a string")
+	}
+	if strings.IndexFunc(group, unicode.IsControl) >= 0 || strings.Contains(group, `\`) {
+		return "", errors.New("group must not contain control characters or backslashes")
+	}
+	group = strings.TrimSpace(group)
+	if strings.HasPrefix(group, "-") || len(group) > 200 {
+		return "", errors.New("group must not start with '-' or exceed 200 bytes")
+	}
+	for part := range strings.SplitSeq(group, "/") {
+		switch strings.TrimSpace(part) {
+		case "", ".", "..":
+			return "", errors.New("group must be a name or path without empty, '.' or '..' segments")
+		}
+	}
+	return group, nil
 }
 
 func validMessage(s string, required bool) (string, error) {
@@ -375,6 +403,10 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 		if !contains(LaunchTools, toolName) {
 			return nil, "", badArgs(fmt.Errorf("tool must be one of %s", strings.Join(LaunchTools, ", ")))
 		}
+		group, err := launchGroup(a)
+		if err != nil {
+			return nil, "", badArgs(err)
+		}
 		msg, err := a.str("message")
 		if err == nil {
 			msg, err = validMessage(msg, false)
@@ -383,6 +415,9 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 			return nil, "", badArgs(err)
 		}
 		args := []string{"launch", "--json", "--no-parent", "-t", title, "-c", toolName}
+		if group != "" {
+			args = append(args, "--group", group)
+		}
 		var stdin []byte
 		if msg != "" {
 			args = append(args, "--message-file", "-")
