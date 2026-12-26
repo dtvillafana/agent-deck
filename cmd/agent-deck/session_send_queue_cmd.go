@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/assistant"
 	"github.com/asheshgoplani/agent-deck/internal/comms"
 	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/recall/query"
@@ -159,12 +160,13 @@ func ledgerQueuedSend(r *sendqueue.Record, inboxOwned bool) {
 // types anything itself; it returns at once.
 // queueSend reports replayed=true when an --idempotency-key matched a send
 // queued earlier: nothing new was queued, and the caller counts no send.
-func queueSend(profile string, storage *session.Storage, inst *session.Instance, message string, images []string, tagged bool, ledgerSender string, requireInputPrompt, ignoreBudget bool, idempotencyKey string, out *CLIOutput) (replayed bool) {
+func queueSend(profile string, storage *session.Storage, inst *session.Instance, message string, images []string, tagged bool, ledgerSender string, requireInputPrompt, ignoreBudget bool, idempotencyKey, grokTarget string, out *CLIOutput) (replayed bool) {
 	now := time.Now()
 	status := "unknown"
 	s := sendqueue.Send{
 		SessionID: inst.ID, SessionTitle: inst.Title, Tool: inst.Tool, Running: inst.Exists(),
 		Message: message, Images: images, RequireInputPrompt: requireInputPrompt,
+		GrokTarget:  grokTarget,
 		CodexTagged: tagged && session.IsCodexCompatible(inst.Tool),
 		Sender:      ledgerSender, Deadline: now.Add(sendqueue.DefaultRetryBudget), Ledger: ledgerSendAllowed(),
 		IgnoreBudget: ignoreBudget,
@@ -332,6 +334,7 @@ func recordFields(r *sendqueue.Record) map[string]interface{} {
 	b, _ := json.Marshal(r)
 	var m map[string]interface{}
 	_ = json.Unmarshal(b, &m)
+	delete(m, "grok_target") // worker-only constraints, not part of the receipt
 	return m
 }
 
@@ -616,8 +619,11 @@ const (
 	childTyped     childOutcome = iota // exit 0: typed, submission not confirmed
 	childSubmitted                     // exit 0 with confirmed submission
 	childNotSent                       // refused before typing: safe to retry
+	childRejected                      // permanently refused before typing
 	childUnknown                       // anything else: may have been typed
 )
+
+const deliveryGrokTargetRefused = "grok_target_refused"
 
 // notSentDeliveries are the `session send` outcomes that guarantee nothing
 // was typed, so the worker may try again once the target settles.
@@ -652,6 +658,10 @@ func classifyChild(result map[string]interface{}, code int) (childOutcome, strin
 	}
 	if notSentDeliveries[delivery] {
 		return childNotSent, delivery
+	}
+	if delivery == deliveryGrokTargetRefused {
+		reason, _ := result["error"].(string)
+		return childRejected, reason + "; nothing was typed"
 	}
 	if delivery == deliveryMenuOpen {
 		if reason, _ := result["error"].(string); strings.Contains(reason, "no keys typed") {
@@ -886,7 +896,15 @@ func typeQueued(profile, dir string, rec *sendqueue.Record, inst *session.Instan
 		return false
 	}
 	child := sendChild
-	if status == queueReleaseStatus {
+	if rec.GrokTarget != "" {
+		// The worker is shared by multiple senders. Restore only this entry's
+		// constraints in the child which resolves the session before typing.
+		child = func(profile, id, message, resultPath string) (int, func() int, error) {
+			return startChildSendWithOptions(profile, id, message, resultPath, childSendOptions{
+				requireInputPrompt: true, noWait: status == queueReleaseStatus, grokTarget: rec.GrokTarget,
+			})
+		}
+	} else if status == queueReleaseStatus {
 		child = sendChildRelease
 	} else if rec.RequireInputPrompt {
 		child = sendChildGuarded
@@ -982,6 +1000,8 @@ func applyChildResult(rec *sendqueue.Record, result map[string]interface{}, code
 			r.ClaudeSessionID = id
 		}
 		switch outcome {
+		case childRejected:
+			r.State, r.Reason, r.Verdict = sendqueue.StateFailed, reason, "unknown"
 		case childSubmitted:
 			r.State, r.Reason, r.Verdict = sendqueue.StateSubmitted, "", "delivered"
 		case childTyped:
@@ -1176,6 +1196,7 @@ func startChildSend(profile, id, message, resultPath string) (int, func() int, e
 
 // childSendOptions are the extra `session send` flags a queue child carries.
 type childSendOptions struct {
+	grokTarget         string
 	requireInputPrompt bool // --require-input-prompt: refuse untyped without an input prompt
 	noWait             bool // --no-wait: skip the readiness wait
 }
@@ -1220,6 +1241,9 @@ func startChildSendWithOptions(profile, id, message, resultPath string, opts chi
 	// send, not a harness, and it resolves the target's transcript through
 	// the same CLAUDE_CONFIG_DIR its parent sees.
 	cmd.Env = append(os.Environ(), queueSendIDEnv+"="+strings.TrimSuffix(filepath.Base(resultPath), ".result")) //nolint:forbidigo // verbatim pass-through, see above
+	if opts.grokTarget != "" {
+		cmd.Env = append(cmd.Env, assistant.GrokTargetEnv+"="+opts.grokTarget)
+	}
 	cmd.Stdout = out
 	if err := cmd.Start(); err != nil {
 		return 0, nil, errors.Join(err, out.Close())

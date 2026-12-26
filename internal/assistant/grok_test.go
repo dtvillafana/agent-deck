@@ -392,6 +392,169 @@ func TestGrokLaunchGroup(t *testing.T) {
 	}
 }
 
+type grokExec struct {
+	fakeExec
+	target string
+}
+
+func (x *grokExec) Run(ctx context.Context, profile string, args []string, stdin []byte) ([]byte, error) {
+	x.target, _ = ctx.Value(grokTargetKey{}).(string)
+	out, err := x.fakeExec.Run(ctx, profile, args, stdin)
+	if slices.Contains(args, "--queue") {
+		return []byte(`{"verdict":"queued","send_id":"q1"}`), nil
+	}
+	return out, err
+}
+
+func TestGrokStartingAgent(t *testing.T) {
+	svc, _ := newTestService(t, Limits{WritePerMinute: 40})
+	fx := &grokExec{}
+	svc.Exec = fx
+	path := t.TempDir()
+	p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Scopes: []Scope{ScopeRead, ScopeLaunch}, Agents: LaunchTools, Projects: []string{path}}
+	g, err := NewGrokServer(svc, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{Name: "bot", Profile: p.Profile, Scopes: p.Scopes}
+	for _, tool := range p.tools(rec) {
+		if tool.Name == ToolLaunchSession {
+			props := tool.InputSchema["properties"].(map[string]any)
+			if props["starting_agent"] == nil || slices.Contains(tool.InputSchema["required"].([]string), "starting_agent") {
+				t.Errorf("missing optional starting_agent: %v", tool.InputSchema)
+			}
+		}
+	}
+	call := func(tool string, agent any) Result {
+		raw, _ := json.Marshal(toolArgs{"instance": p.instance(), "tool": tool, "starting_agent": agent, "group": "managed", "path": path, "title": "review"})
+		return g.svc.Call(t.Context(), rec, ToolLaunchSession, raw, "grok-bot")
+	}
+	for _, tool := range LaunchTools {
+		if tool != "opencode" {
+			if r := call(tool, "plan"); r.Err == nil || r.Err.Code != CodeInvalid || !strings.Contains(r.Err.Message, "opencode") {
+				t.Errorf("%s: want opencode-only error, got %v", tool, r.Err)
+			}
+		}
+	}
+	for _, agent := range []any{nil, 3, "", " ", "-x", "build\n", "a b", "../plan", "build;sh", strings.Repeat("x", 129)} {
+		if r := call("opencode", agent); r.Err == nil || r.Err.Code != CodeInvalid {
+			t.Errorf("accepted %#v: %+v", agent, r)
+		}
+	}
+	if len(fx.calls) != 0 {
+		t.Fatal("invalid launch reached CLI")
+	}
+	if r := call("opencode", "code-review_2"); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	inst := &session.Instance{Tool: "opencode", ProjectPath: path}
+	if err := inst.SetOpenCodeOptions(&session.OpenCodeOptions{Model: "provider/model"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(GrokTargetEnv, fx.target)
+	if err := CheckGrokTarget(p.Profile, inst, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if opts := inst.GetOpenCodeOptions(); opts == nil || opts.Agent != "code-review_2" || opts.Model != "provider/model" {
+		t.Fatalf("launch options: %+v", opts)
+	}
+}
+
+func TestGrokBusyMessageTools(t *testing.T) {
+	for _, name := range []string{"steer_message", "queue_message"} {
+		t.Run(name, func(t *testing.T) {
+			svc, _ := newTestService(t, Limits{ReadPerMinute: 10, WritePerMinute: 30})
+			fx := &grokExec{}
+			svc.Exec = fx
+			p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Scopes: []Scope{ScopeRead, ScopeSend}, Agents: LaunchTools, AllProjects: true}
+			g, err := NewGrokServer(svc, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := Record{Name: "bot", Profile: p.Profile, Scopes: p.Scopes}
+			read := Record{Name: "reader", Profile: p.Profile, Scopes: []Scope{ScopeRead}}
+			listed := func(r Record) bool {
+				return slices.ContainsFunc(p.tools(r), func(tool Tool) bool {
+					return tool.Name == name && tool.Scope == ScopeSend && tool.Write && tool.Annotations["readOnlyHint"] == false &&
+						slices.Equal(tool.InputSchema["required"].([]string), []string{"session", "message", "instance"})
+				})
+			}
+			if !listed(rec) || listed(read) {
+				t.Error("incorrect tool discovery")
+			}
+			if _, ok := LookupTool(name); ok {
+				t.Fatal("Grok-only tool exposed to other connectors")
+			}
+			args := func(instance, id, msg string) json.RawMessage {
+				raw, _ := json.Marshal(toolArgs{"instance": instance, "session": id, "message": msg})
+				return raw
+			}
+			valid := args(p.instance(), "s2", "Review the latest changes")
+			if r := svc.Call(t.Context(), read, name, valid, "grok-bot"); r.Err == nil || r.Err.Code != CodeScopeMissing {
+				t.Errorf("read-only token: %+v", r)
+			}
+			for _, raw := range []json.RawMessage{
+				args("other", "s2", "review"), args(p.instance(), "bad id", "review"),
+				args(p.instance(), "s2", "yes"), args(p.instance(), "s2", "do this\n/quit"),
+				args(p.instance(), "s2", "!ls"), args(p.instance(), "s2", "a\x1bb"), args(p.instance(), "s2", ""),
+			} {
+				if r := svc.Call(t.Context(), rec, name, raw, "grok-bot"); r.Err == nil || r.Err.Code != CodeInvalid {
+					t.Errorf("invalid call %s: %+v", raw, r)
+				}
+			}
+			if len(fx.calls) != 0 {
+				t.Fatal("refused call reached CLI")
+			}
+			params, _ := json.Marshal(map[string]any{"name": name, "arguments": valid})
+			result, rpcErr := g.mcp.dispatch(t.Context(), rec, rpcRequest{Method: "tools/call", Params: params})
+			if rpcErr != nil || result.(map[string]any)["isError"] != false {
+				t.Fatalf("tools/call: %v %v", result, rpcErr)
+			}
+			call := fx.last()
+			if call.profile != p.Profile || call.stdin != "Review the latest changes" || !slices.Equal(call.args[:2], []string{"session", "send"}) ||
+				!slices.Contains(call.args, "--require-input-prompt") || !slices.Contains(call.args, "--no-tag") ||
+				!slices.Equal(call.args[len(call.args)-3:], []string{"--message-file", "-", "s2"}) {
+				t.Fatalf("wrong send: %+v", call)
+			}
+			queue := name == "queue_message"
+			if slices.Contains(call.args, "--queue") != queue || slices.Contains(call.args, "--no-wait") == queue {
+				t.Fatalf("wrong mode: %v", call.args)
+			}
+			data := result.(map[string]any)["structuredContent"].(map[string]any)
+			if data["instance"] != p.instance() || (queue && data["send_id"] != "q1") {
+				t.Fatalf("missing receipt: %v", data)
+			}
+			path := t.TempDir()
+			t.Setenv(GrokTargetEnv, fx.target)
+			inst := &session.Instance{ID: "s2", Tool: "opencode", ProjectPath: path}
+			opts, err := CheckGrokSendTarget(p.Profile, inst)
+			if err != nil || opts.Steer == queue || opts.QueuedTarget == "" {
+				t.Fatalf("send mode: %+v %v", opts, err)
+			}
+			for _, changed := range []*session.Instance{
+				{ID: "s2", Tool: "codex", ProjectPath: path},
+				{ID: "s2", Tool: "opencode", ProjectPath: t.TempDir()},
+				{ID: "s2", Tool: "opencode", ProjectPath: path, SSHHost: "remote"},
+			} {
+				t.Setenv(GrokTargetEnv, opts.QueuedTarget)
+				if _, err := CheckGrokSendTarget(p.Profile, changed); err == nil {
+					t.Error("queued delivery followed a changed target")
+				}
+			}
+			for _, tool := range LaunchTools {
+				t.Setenv(GrokTargetEnv, fx.target)
+				if err := CheckGrokTarget(p.Profile, &session.Instance{ID: "s2", Tool: tool, ProjectPath: path}, true, false); err != nil {
+					t.Errorf("%s: %v", tool, err)
+				}
+			}
+			t.Setenv(GrokTargetEnv, fx.target)
+			if err := CheckGrokTarget(p.Profile, &session.Instance{ID: "s23", Tool: "codex", ProjectPath: path}, true, false); err == nil {
+				t.Error("target ID prefix accepted")
+			}
+		})
+	}
+}
+
 func TestGrokAllProjects(t *testing.T) {
 	p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Scopes: []Scope{ScopeRead, ScopeSend, ScopeLaunch}, Agents: LaunchTools, AllProjects: true}
 	if err := p.validate(); err != nil {

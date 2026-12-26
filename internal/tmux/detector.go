@@ -1290,7 +1290,7 @@ func AgentComposerVisible(tool, content string) bool {
 	case "gemini":
 		return NewPromptDetector("gemini").HasPrompt(content)
 	case "opencode", "opencode2":
-		return hasOpenCodeComposer(content)
+		return hasOpenCodeComposer(content, false)
 	}
 	return false
 }
@@ -1298,7 +1298,7 @@ func AgentComposerVisible(tool, content string) bool {
 // OpenCode keeps this frame and a footer below it even when the placeholder
 // has been replaced by a draft. Require the intact frame near the bottom: a
 // dialog can leave fragments of the composer visible behind it.
-func hasOpenCodeComposer(content string) bool {
+func hasOpenCodeComposer(content string, steer bool) bool {
 	// A dialog leaves the composer visible behind its semi-transparent
 	// backdrop, and the transcript beside it keeps its text, so match the
 	// close label anywhere on the row rather than at the line start.
@@ -1314,7 +1314,13 @@ func hasOpenCodeComposer(content string) bool {
 	// columns and when the usage readout leaves no room, and either the
 	// readout or nothing at all can be the last line instead.
 	if n := len(lines); n > 1 && !openCodeFrameBorder(lines[n-1]) {
-		if !openCodeComposerFooterLine(lines[n-1]) {
+		footer := lines[n-1]
+		if steer {
+			// The normal busy hint is compatible with explicit steering. Keep
+			// rejecting shell mode, interrupt confirmation and shell prompts.
+			footer = strings.Replace(footer, "esc interrupt", "", 1)
+		}
+		if !openCodeComposerFooterLine(footer) {
 			return false
 		}
 		lines = lines[:n-1]
@@ -1339,9 +1345,16 @@ func hasOpenCodeComposer(content string) bool {
 // Text typed by automation would join a draft and submit both.
 func openCodeComposerEmpty(content string) bool {
 	content = StripANSI(content)
-	if !hasOpenCodeComposer(content) {
-		return false
-	}
+	return hasOpenCodeComposer(content, false) && openCodeDraftEmpty(content)
+}
+
+// OpenCodeSteerComposer accepts the busy footer only for an explicit steer.
+// Require an empty box before the paste, then allow our text before Enter.
+func OpenCodeSteerComposer(content string, requireEmpty bool) bool {
+	return hasOpenCodeComposer(content, true) && (!requireEmpty || openCodeDraftEmpty(content))
+}
+
+func openCodeDraftEmpty(content string) bool {
 	lines := strings.Split(content, "\n")
 	border := len(lines) - 1
 	for border >= 0 && !openCodeFrameBorder(lines[border]) {

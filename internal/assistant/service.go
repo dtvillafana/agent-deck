@@ -188,7 +188,7 @@ func (s *Service) Call(ctx context.Context, rec Record, name string, rawArgs jso
 		return Result{Err: &CallError{Code: code, Message: msg, Hint: hint}}
 	}
 
-	tool, ok := LookupTool(name)
+	tool, ok := s.lookupTool(name)
 	// Every call, refused or not, spends from the token's budget first, so
 	// a token cannot flood the audit log with unknown-tool, bad-argument or
 	// scope-missing calls.

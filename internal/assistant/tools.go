@@ -59,11 +59,24 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 // Tools is the full tool list in a stable order. There is no stop, remove,
 // restart or kill tool, on purpose.
 func Tools() []Tool {
-	tools := toolList()
+	return annotatedTools(toolList())
+}
+
+func annotatedTools(tools []Tool) []Tool {
 	for i := range tools {
 		tools[i].Annotations = map[string]any{"readOnlyHint": !tools[i].Write}
 	}
 	return tools
+}
+
+func messageTool(name string) Tool {
+	return Tool{
+		Name:        name,
+		Description: "Send a message to a running session, as if the user typed it. ASK THE USER FIRST and show them the message. Needs scope send.",
+		InputSchema: objSchema(map[string]any{"session": strProp("Session id or title, as returned by list_sessions"), "message": strProp("The text to send")}, "session", "message"),
+		Scope:       ScopeSend,
+		Write:       true,
+	}
 }
 
 func toolList() []Tool {
@@ -95,13 +108,7 @@ func toolList() []Tool {
 			InputSchema: objSchema(map[string]any{"session": sessionProp}, "session"),
 			Scope:       ScopeRead,
 		},
-		{
-			Name:        ToolSendMessage,
-			Description: "Send a message to a running session, as if the user typed it. ASK THE USER FIRST and show them the message. Needs scope send.",
-			InputSchema: objSchema(map[string]any{"session": sessionProp, "message": strProp("The text to send")}, "session", "message"),
-			Scope:       ScopeSend,
-			Write:       true,
-		},
+		messageTool(ToolSendMessage),
 		{
 			Name:        ToolApprove,
 			Description: "Answer the approval prompt currently visible in a session (Codex). choice: once (default), always, session, or a displayed option number. ASK THE USER FIRST. Needs scope approve.",
@@ -329,7 +336,7 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 		}
 		return string(out), ref, nil
 
-	case ToolSendMessage:
+	case ToolSendMessage, ToolSteerMessage, ToolQueueMessage:
 		ref, err := sessionRef(a)
 		if err != nil {
 			return nil, "", badArgs(err)
@@ -343,9 +350,16 @@ func (s *Service) runTool(ctx context.Context, rec Record, tool Tool, a toolArgs
 		}
 		args := []string{"session", "send", "--json", "--message-file", "-", ref}
 		if s.grok != nil {
-			// Skip the readiness wait so a menu is refused instead of waiting
-			// for the owner to clear it. Prompt checks and verification still run.
-			args = []string{"session", "send", "--no-wait", "--require-input-prompt", "--no-tag", "--timeout", "30s", "--message-file", "-", ref}
+			args = []string{"session", "send"}
+			switch tool.Name {
+			case ToolQueueMessage:
+				args = append(args, "--queue", "--json")
+			case ToolSteerMessage:
+				args = append(args, "--no-wait", "--json")
+			default:
+				args = append(args, "--no-wait")
+			}
+			args = append(args, "--require-input-prompt", "--no-tag", "--timeout", "30s", "--message-file", "-", ref)
 		}
 		out, err := s.Exec.Run(ctx, rec.Profile, args, []byte(msg))
 		if err != nil {

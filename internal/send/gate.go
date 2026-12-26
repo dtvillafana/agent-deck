@@ -596,6 +596,16 @@ type GatedPane struct {
 	message  string         // what the current operation types
 	typed    int            // key batches this operation sent
 	echo     time.Duration  // EchoWait for this pane; 0: the default
+
+	steerOpenCode bool
+}
+
+// AllowOpenCodeSteering opts this send into OpenCode's mid-turn composer.
+// Ordinary sends and readiness probes continue to require the idle footer.
+func (g *GatedPane) AllowOpenCodeSteering() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.steerOpenCode = g.tool == GateOpenCode || g.tool == "opencode2"
 }
 
 // patternAnchor is where a tool's prompt pattern matched before the
@@ -815,6 +825,10 @@ func (g *GatedPane) allows(raw, content string, stage gateStage) (ok, pending bo
 		return (g.tool != GateCustom && composerAtInput(g.tool, content, g.patterns, typed)) || g.anchorAllows(content), false
 	}
 	first := stage == stageType && g.typed == 0
+	if g.steerOpenCode && !tmux.AgentComposerVisible(GateOpenCode, content) {
+		_, panel := approvalPanel(g.tool, trimmedLines(content), g.patterns, typed)
+		return !panel && tmux.OpenCodeSteerComposer(content, first), false
+	}
 	switch {
 	case g.tool == GateShell || !knownComposerFamily(g.tool):
 		return first && g.recordShellPrompt(raw), false
