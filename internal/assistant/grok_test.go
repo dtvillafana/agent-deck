@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -600,8 +601,178 @@ func TestGrokAllProjects(t *testing.T) {
 	}
 }
 
+type routineExec struct{ fakeExec }
+
+func (x *routineExec) Run(ctx context.Context, profile string, args []string, stdin []byte) ([]byte, error) {
+	if args[0] == "launch" {
+		return []byte(`{"session_id":"launched"}`), nil
+	}
+	if args[len(args)-1] == "failed" {
+		return nil, errors.New("send refused")
+	}
+	return x.fakeExec.Run(ctx, profile, args, stdin)
+}
+
+func TestGrokRoutineManagedSessions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	svc, _ := newTestService(t, DefaultLimits)
+	svc.Exec = &routineExec{}
+	p := GrokPolicy{Issuer: testIssuer, Profile: "_test", Routine: true, Scopes: []Scope{ScopeRead, ScopeSend, ScopeLaunch}, Agents: []string{"claude"}, AllProjects: true}
+	g, err := NewGrokServer(svc, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := session.NewStorageWithProfile(p.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	project := t.TempDir()
+	var instances []*session.Instance
+	for _, id := range []string{"launched", "sent", "steered", "queued", "grouped", "other", "read", "failed", "denied", "prefix", "muted"} {
+		inst := session.NewInstance(id, project)
+		inst.ID, inst.GroupPath = id, "work"
+		switch id {
+		case "grouped", "muted":
+			inst.GroupPath = "grok-bot-managed"
+			inst.NoTransitionNotify = id == "muted"
+		case "prefix":
+			inst.GroupPath = "grok-bot-managed-copy"
+		}
+		instances = append(instances, inst)
+	}
+	if err := storage.SaveWithGroups(instances, nil); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := events.DirFor(p.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus, err := events.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+	now := time.Now()
+	if err := g.State.update(func(d *grokDisk) error {
+		d.Grant = grokGrant{Client: "pilot", Access: HashToken("token"), Refresh: HashToken("refresh"), Started: now, Scopes: p.Scopes, AccessUntil: now.Add(time.Hour), Until: now.Add(time.Hour)}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commit := func(id, turn string) events.Frame {
+		t.Helper()
+		ev := session.TransitionNotificationEvent{Profile: p.Profile, ChildSessionID: id, TurnUUID: turn, FromStatus: "running", ToStatus: "idle"}
+		kind := "session.transition"
+		if id == "launched" || id == "other" {
+			kind = "session.finished"
+		}
+		f, err := bus.Commit(kind, id, ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	before := commit("sent", "before management")
+	svc.now = func() time.Time { return time.UnixMilli(before.TS + 1) }
+	for _, tc := range []struct {
+		name, id string
+		fail     bool
+	}{
+		{ToolLaunchSession, "launched", false}, {ToolSendMessage, "sent", false},
+		{ToolSteerMessage, "steered", false}, {ToolQueueMessage, "queued", false},
+		{ToolReadOutput, "read", false}, {ToolSendMessage, "failed", true}, {ToolSendMessage, "denied", true},
+	} {
+		args := toolArgs{"instance": p.instance(), "session": tc.id, "message": "Review this"}
+		switch tc.name {
+		case ToolLaunchSession:
+			args = toolArgs{"instance": p.instance(), "title": "other", "tool": "claude", "path": project}
+		case ToolReadOutput:
+			args = toolArgs{"session": tc.id}
+		}
+		if tc.id == "denied" {
+			args["instance"] = "wrong"
+		}
+		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tc.name, "arguments": args}})
+		w := grokRequest(g, "POST", MCPPath, string(raw), "token")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"isError":`+fmt.Sprint(tc.fail)) {
+			t.Fatalf("%s: %d %s", tc.id, w.Code, w.Body)
+		}
+	}
+	// Refresh and restart with the same grant. A title matching a launch or
+	// a successful read must not count as management.
+	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {"pilot"}, "refresh_token": {"refresh"}}
+	if w := grokRequest(g, "POST", "/token", form.Encode(), ""); w.Code != 200 {
+		t.Fatalf("refresh failed: %d", w.Code)
+	}
+	g, err = NewGrokServer(svc, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, inst := range instances {
+		commit(inst.ID, "after management")
+	}
+	var posts atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Events []routineEvent }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		var ids []string
+		for _, e := range body.Events {
+			ids = append(ids, e.Session)
+		}
+		if !slices.Equal(ids, []string{"launched", "sent", "steered", "queued", "grouped"}) {
+			t.Errorf("unexpected webhook sessions: %v", ids)
+		}
+		posts.Add(1)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	err = g.follow(ctx, GrokRoutine{srv.URL, "key"}, srv.Client(), 25*time.Millisecond)
+	if (err != nil && !errors.Is(err, context.DeadlineExceeded)) || posts.Load() != 1 {
+		t.Fatalf("posts=%d err=%v", posts.Load(), err)
+	}
+	if err := g.State.Revoke(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.State.update(func(d *grokDisk) error {
+		d.Grant = grokGrant{Started: time.Now(), Until: now.Add(time.Hour)}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An in-flight request authenticated under the old grant finishes late.
+	old := Record{Name: "grok-bot._test", Profile: p.Profile, Scopes: p.Scopes, CreatedAt: now}
+	raw, _ := json.Marshal(toolArgs{"instance": p.instance(), "session": "sent", "message": "Review again"})
+	if r := svc.Call(t.Context(), old, ToolSendMessage, raw, "grok-bot"); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	last := commit("sent", "new pairing")
+	resume, stop := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer stop()
+	_ = g.follow(resume, GrokRoutine{srv.URL, "key"}, srv.Client(), 25*time.Millisecond)
+	checkpoint, err := os.ReadFile(g.State.path + ".events")
+	var progress routineProgress
+	if err != nil || json.Unmarshal(checkpoint, &progress) != nil || progress.Cursor != last.Cursor || posts.Load() != 1 {
+		t.Fatalf("new pairing must checkpoint ignored events without posting: cursor=%d want=%d posts=%d err=%v", progress.Cursor, last.Cursor, posts.Load(), err)
+	}
+}
+
 func TestGrokRoutineRetryAndResume(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	g, _ := testGrok(t)
+	storage, err := session.NewStorageWithProfile(g.policy.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	inst := session.NewInstance("grouped", t.TempDir())
+	inst.ID, inst.GroupPath = "s2", "grok-bot-managed"
+	if err := storage.SaveWithGroups([]*session.Instance{inst}, nil); err != nil {
+		t.Fatal(err)
+	}
 	dir, err := events.DirFor(g.policy.Profile)
 	if err != nil {
 		t.Fatal(err)
@@ -676,5 +847,20 @@ func TestGrokRoutineRetryAndResume(t *testing.T) {
 	_ = g.follow(resume, h, srv.Client(), 25*time.Millisecond)
 	if posts.Load() != 2 || checkpoint().Cursor != next.Cursor {
 		t.Fatal("repeated an acknowledged turn", posts.Load(), checkpoint())
+	}
+	ev.TurnUUID = "new-turn"
+	moved, err := bus.Commit("session.transition", ev.ChildSessionID, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst.GroupPath = "elsewhere"
+	if err := storage.SaveWithGroups([]*session.Instance{inst}, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterMove, cancelMove := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelMove()
+	_ = g.follow(afterMove, h, srv.Client(), 25*time.Millisecond)
+	if posts.Load() != 2 || checkpoint().Cursor != moved.Cursor {
+		t.Fatal("group opt-in persisted after moving out", posts.Load(), checkpoint())
 	}
 }

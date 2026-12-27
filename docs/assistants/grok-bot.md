@@ -150,6 +150,21 @@ run `agent-deck notify-daemon` under the same user. Leave transition events
 enabled. This daemon records session changes without a conductor. A session
 opted out of transition notifications won't produce these notices.
 
+The Routine only receives notices for local sessions that meet either condition:
+
+- Grok Bot successfully launched the session or used `send_message`,
+  `steer_message` or `queue_message` on it during the current pairing. Queuing
+  counts when Agent Deck accepts the message. Reading a session or making a
+  failed request does not enroll it.
+- The session is in the exact `grok-bot-managed` group at delivery time.
+  Move an existing session there to opt it in without sending a message.
+  Moving it out removes this opt-in unless Grok Bot also managed it directly.
+
+Direct enrollment survives restarts and token refreshes. Revoking or replacing
+the pairing clears it. Sessions managed before this feature was installed need
+a new management action or the group opt-in. This filter leaves other Agent
+Deck notifications and on-demand MCP reads unchanged.
+
 Create a [webhook Routine](https://docs.x.ai/grok-bot/routine-triggers#webhooks)
 in Grok Bot. Example instruction:
 

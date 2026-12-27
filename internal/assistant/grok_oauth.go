@@ -93,7 +93,7 @@ func (g *GrokServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err != nil || current.Grant.Access != a.Access || !g.State.now().Before(a.AccessUntil) {
 				return Record{}, ErrUnknownToken
 			}
-			return Record{Name: "grok-bot." + g.policy.Profile, Profile: g.policy.Profile, Assistant: "grok-bot", Scopes: a.Scopes}, nil
+			return Record{Name: "grok-bot." + g.policy.Profile, Profile: g.policy.Profile, Assistant: "grok-bot", Scopes: a.Scopes, CreatedAt: a.Started}, nil
 		})
 	case "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource":
 		writeJSON(w, 200, map[string]any{"resource": base + MCPPath, "authorization_servers": []string{base}, "scopes_supported": scopes, "bearer_methods_supported": []string{"header"}})
@@ -232,7 +232,7 @@ var approvalPage = template.Must(template.New("approve").Parse(`<!doctype html>
 <p>Grant: <strong>{{.Scopes}}</strong> for 30 days. This replaces the previous grant.
 Connected apps may be used by every Bot on the account.</p>
 {{if .Agents}}<p>Write access: {{.Agents}} in {{.Projects}}</p>{{end}}
-{{if .Routine}}<p>Agent Deck will also send session IDs and status changes to the configured Grok Routine.</p>{{end}}
+{{if .Routine}}<p>Agent Deck will send IDs and status changes to the Grok Routine only for sessions this connection launches or messages, and sessions in the grok-bot-managed group.</p>{{end}}
 <p>Check the callback belongs to your connector: <code>{{.Redirect}}</code>.
 Only proceed if you started this connection. Close this page to cancel.</p>
 <form method="post"><label>One-time code from your terminal

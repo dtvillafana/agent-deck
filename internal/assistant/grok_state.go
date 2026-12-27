@@ -108,6 +108,9 @@ type grokGrant struct {
 	Used                    []string
 	AccessUntil, Until      time.Time
 	Started                 time.Time
+	// First successful management call per session, in event-bus milliseconds.
+	// Token refresh preserves it; replacing or revoking the grant clears it.
+	ManagedSince map[string]int64 `json:",omitempty"`
 }
 
 func secret() string {

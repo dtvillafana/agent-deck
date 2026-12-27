@@ -47,10 +47,31 @@ func LoadGrokRoutine(path string) (GrokRoutine, error) {
 	return h, nil
 }
 
+// Record the start of a successful call so a fast turn that finished during
+// the CLI invocation is eligible, but earlier events in the backlog are not.
+func (s GrokState) markManaged(grant time.Time, id string, started time.Time) error {
+	if !session.ValidRemoteSessionID(id) || grant.IsZero() {
+		return errors.New("missing Grok grant or session identity")
+	}
+	return s.update(func(d *grokDisk) error {
+		if !d.Grant.Started.Equal(grant) || !s.now().Before(d.Grant.Until) {
+			return errInvalidGrant
+		}
+		if d.Grant.ManagedSince == nil {
+			d.Grant.ManagedSince = make(map[string]int64)
+		}
+		if since, ok := d.Grant.ManagedSince[id]; !ok || started.UnixMilli() < since {
+			d.Grant.ManagedSince[id] = started.UnixMilli()
+		}
+		return nil
+	})
+}
+
 type routineEvent struct {
 	ID      string `json:"id"`
 	Session string `json:"session"`
 	Status  string `json:"status"`
+	ts      int64
 }
 
 // Never marshal a bus frame to the webhook: it may contain the transcript,
@@ -85,7 +106,48 @@ func (p GrokPolicy) notice(f events.Frame) (routineEvent, bool) {
 	if key == "" {
 		key = fmt.Sprint(f.Cursor)
 	}
-	return routineEvent{HashToken(p.instance() + "\x00" + f.SessionID + "\x00" + key + "\x00" + status), f.SessionID, status}, true
+	return routineEvent{
+		ID:      HashToken(p.instance() + "\x00" + f.SessionID + "\x00" + key + "\x00" + status),
+		Session: f.SessionID, Status: status, ts: f.TS,
+	}, true
+}
+
+// The event stream is profile-wide. Recheck current membership and opt-outs
+// before each post (including retries), without touching tmux or the producer.
+func (p GrokPolicy) managedNotices(batch []routineEvent, grant grokGrant, progress *routineProgress) ([]routineEvent, error) {
+	store, err := session.NewLiveReadOnlyStorageWithProfile(p.Profile)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	rows, _, err := store.LoadLite()
+	if err != nil {
+		return nil, err
+	}
+	eligible := make(map[string]int64)
+	for _, row := range rows {
+		if row.NoTransitionNotify || row.SSHHost != "" || !row.ArchivedAt.IsZero() {
+			continue
+		}
+		if row.GroupPath == "grok-bot-managed" {
+			eligible[row.ID] = 0
+		} else if since, ok := grant.ManagedSince[row.ID]; ok {
+			eligible[row.ID] = since
+		}
+	}
+	kept := batch[:0]
+	for _, ev := range batch {
+		since, ok := eligible[ev.Session]
+		if !ok || ev.ts < since || slices.Contains(progress.Recent, ev.ID) {
+			continue
+		}
+		kept = append(kept, ev)
+		progress.Recent = append(progress.Recent, ev.ID)
+	}
+	if len(progress.Recent) > 512 {
+		progress.Recent = progress.Recent[len(progress.Recent)-512:]
+	}
+	return kept, nil
 }
 
 type routineProgress struct {
@@ -209,10 +271,6 @@ func (g *GrokServer) follow(ctx context.Context, h GrokRoutine, client *http.Cli
 				continue
 			}
 			batch = append(batch, ev)
-			progress.Recent = append(progress.Recent, ev.ID)
-			if len(progress.Recent) > 512 {
-				progress.Recent = progress.Recent[1:]
-			}
 		case <-tick.C:
 			current, err := g.State.read()
 			if err != nil {
@@ -226,6 +284,12 @@ func (g *GrokServer) follow(ctx context.Context, h GrokRoutine, client *http.Cli
 				if now.Before(progress.Next) {
 					continue
 				}
+				batch, err = g.policy.managedNotices(batch, current.Grant, &progress)
+				if err != nil {
+					return err
+				}
+			}
+			if len(batch) > 0 {
 				progress.Next = now.Add(interval)
 				// Persist the throttle before sending, not the unacknowledged cursor.
 				saved.Next = progress.Next
