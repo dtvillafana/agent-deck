@@ -248,6 +248,96 @@ esac
 	}
 }
 
+// The destination runs its configured [opencode] command and nothing else, the
+// moved row keeps it, and a refusal names it.
+func TestSessionTransferOpenCodeDestinationLauncher(t *testing.T) {
+	const v1, v2 = "1.14.3", "opencode v2.6.7"
+	for _, tc := range []struct {
+		name       string
+		binaries   map[string]string
+		configured string
+		want       string // the launcher used, or named in the refusal
+		refused    bool
+	}{
+		{"configured command", map[string]string{"opencode2": v2}, "opencode2", "opencode2", false},
+		{"default command", map[string]string{"opencode": v2}, "", "opencode", false},
+		{"other launchers are not guessed", map[string]string{"opencode2": v2}, "", "opencode", true},
+		{"configured command is 1.x", map[string]string{"custom": v1, "opencode": v2}, "custom", "custom", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			project := filepath.Join(root, "project")
+			bin := filepath.Join(root, "bin")
+			for _, dir := range []string{project, bin} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, version := range tc.binaries {
+				shim := `#!/bin/sh
+case "$*" in
+  --version) echo "` + version + `" ;;
+  "session export ses_transfer") while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/native-chat.json" ;;
+  "session import "*)
+    while IFS= read -r line; do printf '%s\n' "$line"; done < "$3" > "$HOME/native-chat.json"
+    echo 'Imported session: ses_transfer' ;;
+  *) exit 2 ;;
+esac
+`
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(shim), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dst, _ := transferTestSetup(t, filepath.Join(root, "dst"))
+			t.Setenv("PATH", bin)
+			cfg, err := LoadUserConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.OpenCode.Command = tc.configured
+			cfg.Security.TrustedFolders = []string{project}
+			if err := SaveUserConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			ClearUserConfigCache()
+
+			inst := NewInstanceWithTool("native chat", project, "opencode")
+			_, err = PreflightSessionTransferImport(dst, &SessionTransferPreflight{
+				TransferID: testTransferID, SessionID: inst.ID, Title: inst.Title,
+				ProjectPath: project, Tool: inst.Tool, ArtifactCount: 1, OpenCodeExport: true,
+			})
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), strconv.Quote(tc.want)) || !strings.Contains(err.Error(), "[opencode] command") {
+					t.Fatalf("preflight = %v, want a refusal naming %q and the setting", err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("preflight: %v", err)
+			}
+			chat := `{"info":{"id":"ses_transfer","location":{"directory":` + strconv.Quote(project) + `}},"messages":[{"id":"msg_1"}]}`
+			gz, _, err := gzipTransferReader(strings.NewReader(chat), maxTransferArtifactBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ImportSessionTransferBundle(dst, &SessionTransferBundle{
+				Version: SessionTransferBundleVersion, TransferID: testTransferID,
+				Session: &InstanceData{
+					ID: inst.ID, Title: inst.Title, ProjectPath: project, GroupPath: inst.GroupPath,
+					Tool: "opencode", OpenCodeSessionID: "ses_transfer",
+				},
+				Artifacts: []SessionTransferArtifact{{Kind: openCodeExportArtifact, Path: "ses_transfer.json", Mode: 0o600, Gzip: gz}},
+			}); err != nil {
+				t.Fatalf("import: %v", err)
+			}
+			moved := findTransferInstance(instancesFromStorage(t, dst), inst.ID)
+			if moved == nil || moved.Command != tc.want {
+				t.Fatalf("moved session = %+v, want command %q", moved, tc.want)
+			}
+		})
+	}
+}
+
 func TestSessionTransferRoundTripOMP(t *testing.T) {
 	root := t.TempDir()
 	src, srcHome := transferTestSetup(t, filepath.Join(root, "src"))
