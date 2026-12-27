@@ -62,6 +62,15 @@ func TestSSHPasteHint_CtrlVOverSSHWithNoImageShowsTheHintOnce(t *testing.T) {
 	}
 }
 
+func TestSSHPasteHint_BusyOpenCode(t *testing.T) {
+	rec := &hintRecorder{}
+	hint := newTestHint(rec, overSSH, nil, "opencode", openCodeDraftFrame+"  esc interrupt\n")
+	hint.check()
+	if notices := rec.snapshot(); len(notices) != 1 || notices[0] != sshPasteHintNotice() {
+		t.Fatalf("expected the remote attach hint while OpenCode is busy, got %q", notices)
+	}
+}
+
 func TestSSHPasteHint_NoHintWhenItWouldBeWrong(t *testing.T) {
 	cases := []struct {
 		name   string

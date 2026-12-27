@@ -1251,10 +1251,17 @@ func claudeFooterBelow(lines []string) bool {
 	return true
 }
 
+// ImagePasteTargetVisible also accepts a busy OpenCode composer: a manual
+// paste edits the draft without submitting it, unlike an automated send.
+func ImagePasteTargetVisible(tool, content string) bool {
+	if tool == "opencode" || tool == "opencode2" {
+		return hasOpenCodeComposer(StripANSI(content), true)
+	}
+	return AgentComposerVisible(tool, content)
+}
+
 // AgentComposerVisible reports whether the pane shows the input composer of
-// an agent that reads pasted image paths (Claude Code, Gemini, OpenCode).
-// Remote attach turns Ctrl+V with a clipboard image into an upload only then,
-// not in an editor, shell, or dialog that happens to run in the pane. For Claude the
+// Claude Code, Gemini or idle OpenCode. For Claude the
 // composer is its prompt line (❯, or > on older builds; empty or with a draft)
 // between two horizontal rules, the lower one in the pane's last 8 lines;
 // a busy turn keeps the composer, so a paste then queues as typed text does.
@@ -1287,7 +1294,7 @@ func AgentComposerVisible(tool, content string) bool {
 	case "gemini":
 		return NewPromptDetector("gemini").HasPrompt(content)
 	case "opencode", "opencode2":
-		return hasOpenCodeComposer(content)
+		return hasOpenCodeComposer(content, false)
 	}
 	return false
 }
@@ -1295,7 +1302,7 @@ func AgentComposerVisible(tool, content string) bool {
 // OpenCode keeps this frame and a footer below it even when the placeholder
 // has been replaced by a draft. Require the intact frame near the bottom: a
 // dialog can leave fragments of the composer visible behind it.
-func hasOpenCodeComposer(content string) bool {
+func hasOpenCodeComposer(content string, allowBusy bool) bool {
 	// A dialog leaves the composer visible behind its semi-transparent
 	// backdrop, and the transcript beside it keeps its text, so match the
 	// close label anywhere on the row rather than at the line start.
@@ -1311,7 +1318,7 @@ func hasOpenCodeComposer(content string) bool {
 	// columns and when the usage readout leaves no room, and either the
 	// readout or nothing at all can be the last line instead.
 	if n := len(lines); n > 1 && !openCodeFrameBorder(lines[n-1]) {
-		if !openCodeComposerFooterLine(lines[n-1]) {
+		if !openCodeComposerFooterLine(lines[n-1], allowBusy) {
 			return false
 		}
 		lines = lines[:n-1]
@@ -1341,11 +1348,10 @@ func openCodeFrameBorder(line string) bool {
 
 // openCodeComposerFooterLine reports whether a line below the frame is
 // compatible with the composer's footer. The command-palette shortcut is
-// user-configurable and the hint may be absent, so only what proves the pane
-// is somewhere else is rejected: shell mode, an interrupted turn, or a shell
-// prompt where the agent used to be.
-func openCodeComposerFooterLine(line string) bool {
-	return !openCodeFooterElsewhere.MatchString(line)
+// user-configurable and the hint may be absent. Always reject shell mode
+// and shell prompts, even when accepting a draft during a running turn.
+func openCodeComposerFooterLine(line string, allowBusy bool) bool {
+	return !openCodeFooterElsewhere.MatchString(line) && (allowBusy || !openCodeBusyFooter.MatchString(line))
 }
 
 var (
@@ -1355,8 +1361,8 @@ var (
 	// of some text, followed by padding or the end of the line. Shell mode
 	// reads "esc exit shell mode", which the optional label does not match.
 	openCodeModalHeader = regexp.MustCompile(`(?m)\S {4,}esc(?:/enter| close)?(?: {2,}| *$)`)
-	// Footers that mean the pane is not sitting at an idle composer. Shell
-	// prompts count even when the frame above them survived: a footerless
+	openCodeBusyFooter  = regexp.MustCompile(`(?i)\besc (?:again to interrupt|interrupt)\b`)
+	// Shell prompts count even when the frame above them survived: a footerless
 	// pane can end on `❯`, `➜` or `bash-5.2$` after OpenCode exits.
-	openCodeFooterElsewhere = regexp.MustCompile(`(?i)\besc (?:again to interrupt|interrupt|exit shell mode|shell)\b|^\s*[$%#❯➜>](?:\s|$)|^\s*[\w.-]+@[\w.-]+:|[$#❯➜>]\s*$`)
+	openCodeFooterElsewhere = regexp.MustCompile(`(?i)\besc (?:exit shell mode|shell)\b|^\s*[$%#❯➜>](?:\s|$)|^\s*[\w.-]+@[\w.-]+:|[$#❯➜>]\s*$`)
 )

@@ -152,7 +152,7 @@ type remoteImagePaste struct {
 	readImage func() clipboardRead
 	upload    func(ctx context.Context, data []byte, ext string) (string, error)
 	// target returns the session's harness and its pane now: the key is taken
-	// only when that harness's composer is on screen (tmux.AgentComposerVisible),
+	// only when that harness's composer is on screen (tmux.ImagePasteTargetVisible),
 	// never in an editor or a shell.
 	target func(ctx context.Context) (tool, pane string, err error)
 	// write types into the remote session (the attach's input side).
@@ -272,7 +272,7 @@ func (p *remoteImagePaste) composer() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if agent == "" || !tmux.AgentComposerVisible(agent, pane) {
+	if agent == "" || !tmux.ImagePasteTargetVisible(agent, pane) {
 		return "", nil
 	}
 	return agent, nil
