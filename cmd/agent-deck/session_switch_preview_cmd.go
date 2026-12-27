@@ -22,8 +22,8 @@ import (
 // No sessions are stopped, no files are copied, no credentials are read.
 func handleSessionSwitchPreview(profile string, args []string) {
 	fs := flag.NewFlagSet("session switch-preview", flag.ContinueOnError)
-	toHarness := fs.String("to-harness", "", "Target harness (claude, codex, …). Defaults to source harness.")
-	toAccount := fs.String("to-account", "", "Target named account slot (must have a config_dir in config.toml)")
+	toHarness := fs.String("to-harness", "", "Target harness (agy is an alias for antigravity). Defaults to source harness.")
+	toAccount := fs.String("to-account", "", "Target configured account slot; empty means the target default")
 	maxChars := fs.Int("max-chars", session.DefaultHandoffMaxChars,
 		"Character budget for transcript-tail capability display (bytes for multi-byte Unicode)")
 	message := fs.String("message", "", "Optional next request used for preview selection; the request text is not printed (host-local)")
@@ -35,23 +35,24 @@ func handleSessionSwitchPreview(profile string, args []string) {
 		fmt.Println()
 		fmt.Println("Show a read-only preview of what switching a session's account or harness")
 		fmt.Println("would do: capability level, context fidelity, and any preflight refusals.")
-		fmt.Println("Nothing is mutated. Native execution is separate; cross-harness output is plan-only until lifecycle/readiness integration lands.")
+		fmt.Println("This command is read-only. Use session switch to execute a confirmed transfer.")
 		fmt.Println()
 		fmt.Println("Capability levels:")
-		fmt.Println("  native-resume    Same-harness Claude→Claude: exact copy + claude --resume")
-		fmt.Println("  transcript-tail  Cross-harness between any built-in harnesses (Claude, Codex, Pi, Gemini, OpenCode/OpenCode 2, OMP, Hermes, Kimi, Copilot, Crush, Muse, Cursor, Antigravity, Devin; DeepSeek as a source only): budgeted structured handoff (lossy)")
+		fmt.Println("  native-resume    Claude→Claude or Codex→Codex: exact copy and native resume")
+		fmt.Println("  transcript-tail  Other supported switches, including within one harness: budgeted structured handoff (lossy)")
+		fmt.Println("                  Claude, Codex, Pi, Gemini, OpenCode/OpenCode 2, OMP, Hermes, Kimi, Copilot, Crush, Muse, Cursor, Antigravity, Devin; DeepSeek as a source only.")
 		fmt.Println("                  Tool output is omitted unless --include-tool-output; --message/--include-tool-output are host-local and not forwarded by remote switch-preview.")
 		fmt.Println("  unsupported      No switch path (shell, unsupported custom tools, unreadable storage formats)")
 		fmt.Println()
 		fmt.Println("Execution labels:")
 		fmt.Println("  supported        Native same-harness executor exists")
 		fmt.Println("  handoff-only     Use Claude→Codex handoff; this is not native resume")
-		fmt.Println("  planned          Launch plan only; target lifecycle/readiness executor is not implemented")
+		fmt.Println("  planned          Fresh target plan requiring confirmation and native readiness evidence")
 		fmt.Println("  unsupported      No executor exists")
 		fmt.Println()
 		fmt.Println("Account status labels:")
 		fmt.Println("  configured  Slot present in config.toml (live auth not checked)")
-		fmt.Println("  unknown     Slot absent from config.toml — switch would be refused")
+		fmt.Println("  unknown     Missing named slot or unverified default identity for Pi and Antigravity")
 		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
@@ -232,7 +233,7 @@ func printSwitchPreviewHuman(preview *session.SwitchPreview, maxChars int) {
 		if preview.LaunchPlan.Handoff != nil {
 			fmt.Printf("  handoff: selected %d of %d items; omitted %d (budget %d bytes)\n", preview.LaunchPlan.Handoff.Selected, preview.LaunchPlan.Handoff.Total, preview.LaunchPlan.Handoff.Omitted, preview.LaunchPlan.Handoff.BudgetBytes)
 		}
-		fmt.Println("  plan-only: target lifecycle, identity/readiness observation, and registry commit remain unimplemented")
+		fmt.Println("  The source remains active until the fresh target provides native readiness evidence.")
 	}
 
 	if len(preview.Warnings) > 0 {
@@ -254,7 +255,11 @@ func printSwitchPreviewHuman(preview *session.SwitchPreview, maxChars int) {
 		case session.ExecutionHandoffOnly:
 			fmt.Println("Preflight passed — legacy handoff label; this is not native resume.")
 		case session.ExecutionPlanned:
-			fmt.Println("Preflight passed — launch plan only; no executable switch is available.")
+			if preview.LaunchPlan == nil {
+				fmt.Println("No launch plan is available. Review the warnings before switching.")
+			} else {
+				fmt.Println("Review the context loss before running session switch with --confirm-context-loss.")
+			}
 		default:
 			fmt.Println("No refusal was found, but no mutating executor is available.")
 		}

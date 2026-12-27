@@ -177,6 +177,13 @@ than one of its conversations was active in the project since the session was
 created. DeepSeek is a source only: its web and headless profiles cannot continue a
 conversation, and Agent Deck cannot recognize the input prompt of a custom profile.
 
+Antigravity transfers only user requests and assistant answers. Agent Deck reads
+the bound conversation's JSONL transcript first. It uses the older conversation
+database only when the transcript is absent. To switch to a named Antigravity
+account, set `[profiles.<name>.antigravity].data_dir` and use `--to-account <name>`.
+The target must open a fresh conversation in that directory. If the account
+binding changes after planning, the switch stops.
+
 Claude, Codex, Pi, Gemini, OpenCode, OMP, and Copilot targets get the handoff as
 their start-up prompt. If one shows a sign-in or folder-trust screen, the switch
 stays pending with the source active; finish that screen in the target and repeat
@@ -187,6 +194,8 @@ Repeating the switch never delivers the handoff twice. To start over, stop the
 unfinished target with `agent-deck session stop <target-id>` (or
 `agent-deck session remove <target-id>` if it has already exited) and switch the
 source again. Use its session ID: both sessions have the same title until then.
+For Antigravity, stopping alone does not authorize another paste. Check the
+target for work to keep before removing it and retrying.
 A typed-into target that shows a login or setup screen is waited for up to 10
 minutes; interrupting the command leaves the source active.
 
@@ -280,6 +289,15 @@ Smart polling detects what every agent is doing right now:
 | **Error** | `✕` red | Something went wrong |
 
 Opening a waiting session marks it seen and turns it idle (gray) until the agent finishes its next turn. That counts in the TUI (attach, embedded focus, the notification bar) and in the web UI (keeping the session's terminal or chat open for a second; selecting it on another tab or moving past it does not count, and a `--read-only` server, or one with `[web] mutations_enabled = false`, never marks it).
+
+### When a message is refused because the agent has ended
+
+A pane can stay open after its agent has ended, for example with `[shell] exit_to_shell = true`. Agent Deck then refuses messages to that session instead of typing them into the shell. `agent-deck doctor` lists the sessions that take no messages now, and why.
+
+- **To send again:** restart the session (`agent-deck session restart <id>`), or start the agent in that shell by its own name.
+- **The agent runs, but under a name Agent Deck does not know:** restart the session, or add a `[tools.NAME]` entry with its `command` to config.toml, and `compatible_with = "claude"` (or `"codex"`) if it wraps one of them.
+- **The agent runs in a container or on another host, started by hand:** it is recognized when the command names it plainly, as in `docker exec -it web claude`. The name of a container, pod or host does not count.
+- **Your own startup file or launcher script:** end it with the agent, and start nothing after it. Agent Deck cannot always tell a program started there from the agent.
 
 ### Notification Bar
 

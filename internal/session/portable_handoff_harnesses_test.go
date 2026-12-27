@@ -49,7 +49,11 @@ func TestAllBuiltinHarnessesHaveSwitchPathsAndFreshTargetPlans(t *testing.T) {
 			continue // a source only: TestDeepSeekTargetRefused
 		}
 		for _, source := range harnesses {
-			plan, err := BuildFreshTargetLaunchPlan(syntheticTransferExport(source), FreshTargetLaunchOptions{TargetHarness: target})
+			export := syntheticTransferExport(source)
+			if source == "antigravity" {
+				export, _ = switchAgyExport(&Instance{ID: "source", Tool: source, ProjectPath: "/workspace/repo"}, switchAgyID, 0, true)
+			}
+			plan, err := BuildFreshTargetLaunchPlan(export, FreshTargetLaunchOptions{TargetHarness: target})
 			if err != nil {
 				t.Errorf("BuildFreshTargetLaunchPlan(%q -> %q): %v", source, target, err)
 				continue
@@ -496,6 +500,18 @@ func TestExportPortableContext_KimiDeepSeekMuseCrushCursorAntigravity(t *testing
 		if export.Manifest.Source.Tool != "antigravity" || export.Manifest.Source.SessionID != "antigravity-1" {
 			t.Fatalf("Antigravity manifest = %+v", export.Manifest)
 		}
+		// A current transcript wins over legacy storage. A broken transcript
+		// must not silently revive a different version of the conversation.
+		full := agyTestPath(dataDir, inst.AntigravitySessionID, "transcript_full.jsonl")
+		agyTestWrite(t, full, agyTestUser(0, "current request"))
+		export = exportFixture(t, inst, ContextExportOptions{})
+		if export.Manifest.Artifact.Format != "antigravity-jsonl" || !strings.Contains(string(export.Payload), "current request") {
+			t.Fatalf("did not prefer current Antigravity transcript: %s", export.Payload)
+		}
+		agyTestWrite(t, full, "malformed JSON\n")
+		if _, err := ExportPortableContext(inst, ContextExportOptions{}); err == nil {
+			t.Fatal("fell back to the database for a malformed transcript")
+		}
 	})
 }
 
@@ -560,7 +576,7 @@ func TestCrossHarnessPlanCommandSupportsEveryTarget(t *testing.T) {
 			if err := stageCrossHarnessPayload(plan); err != nil {
 				t.Fatal(err)
 			}
-			inst := &Instance{ID: plan.Target.InstanceID, Tool: plan.Target.Tool, Account: plan.Target.Account, ProjectPath: plan.Target.ProjectPath, Title: plan.Target.Title, GroupPath: plan.Target.GroupPath}
+			inst := newCrossHarnessTarget(plan)
 			command, embedded, err := crossHarnessPlanCommand(inst, plan, "")
 			if err != nil {
 				t.Fatalf("crossHarnessPlanCommand: %v", err)
@@ -577,7 +593,8 @@ func TestCrossHarnessPlanCommandSupportsEveryTarget(t *testing.T) {
 			} else if plan.PromptFlag != "" && !strings.HasSuffix(command, " "+plan.PromptFlag) {
 				t.Fatalf("target %s has arguments between its prompt option and the prompt:\n%s", target, command)
 			}
-			if strings.Contains(command, "handoff prompt payload") || !strings.Contains(command, plan.PayloadPath) {
+			// agy receives only its configured command and a separate composer paste.
+			if strings.Contains(command, "handoff prompt payload") || strings.Contains(command, plan.PayloadPath) != (target != "antigravity") {
 				t.Fatalf("target %s command did not reference the staged payload safely:\n%s", target, command)
 			}
 		})

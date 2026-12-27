@@ -29,7 +29,7 @@ func InputGateTool(tool string) string {
 	}
 	t := strings.ToLower(strings.TrimSpace(tool))
 	switch t {
-	case send.GateGemini, send.GateOpenCode, "opencode2", "cursor", "deepseek", "omp", "crush", "hermes":
+	case send.GateGemini, send.GateOpenCode, "opencode2", "cursor", "deepseek", "omp", send.GateCrush, "hermes":
 		return t
 	case "", send.GateShell:
 		return send.GateShell
@@ -40,6 +40,15 @@ func InputGateTool(tool string) string {
 		return t
 	}
 	return send.GateCustom
+}
+
+// MessageRefusal refuses a message that tool would not take as a message
+// (send.MessageRefusal), before it is queued or typed.
+func MessageRefusal(tool, message string) error {
+	if isHermesTool(tool) {
+		return send.MessageRefusal("hermes", message)
+	}
+	return send.MessageRefusal(InputGateTool(tool), message)
 }
 
 var customGateWarned sync.Map
@@ -61,7 +70,7 @@ func GatedPane(target any, tool string) *send.GatedPane {
 		if resolved == nil || len(resolved.PromptStrings)+len(resolved.PromptRegexps) == 0 {
 			if _, seen := customGateWarned.LoadOrStore(tool, true); !seen {
 				logging.ForComponent(logging.CompSession).Warn("input_gate_custom_tool_without_prompt_patterns",
-					"tool", tool,
+					"tool", logging.SanitizeValue(tool),
 					"detail", "automated sends are refused only on a blank pane, a menu, a dialog or an approval panel; set prompt_patterns for this tool to gate them on its composer")
 			}
 		}
@@ -71,6 +80,9 @@ func GatedPane(target any, tool string) *send.GatedPane {
 	g := send.GatedWithPatterns(target, family, resolved)
 	if cfg, err := LoadUserConfig(); err == nil {
 		g.SetEchoWait(cfg.GetSendEchoWait())
+	}
+	if HoldsWhileWorking(tool) {
+		g.SetHermes()
 	}
 	return g
 }
@@ -91,11 +103,17 @@ func SupportsDraftComposer(tool string) bool {
 	}
 }
 
+// HoldsWhileWorking reports a tool that is sent a message only at rest: a send
+// that meets it working waits in the queue. Measured with Hermes 0.21.7.
+func HoldsWhileWorking(tool string) bool {
+	return isHermesTool(tool)
+}
+
 // composerReaderFamily: families judged by a composer reader of their own,
 // not by prompt patterns.
 func composerReaderFamily(family string) bool {
 	switch family {
-	case send.GateClaude, send.GateCodex, send.GateGemini, send.GateAntigravity, send.GateOpenCode, "opencode2", "cursor", "deepseek", "omp", "devin", "crush", "hermes":
+	case send.GateClaude, send.GateCodex, send.GateGemini, send.GateAntigravity, send.GateOpenCode, "opencode2", "cursor", "deepseek", "omp", "devin", send.GateCrush, "hermes":
 		return true
 	}
 	return false

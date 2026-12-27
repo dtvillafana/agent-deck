@@ -409,11 +409,15 @@ func handleSessionFork(profile string, args []string) {
 	if inst.Tool == "opencode" && inst.OpenCodeSessionID == "" && inst.Exists() {
 		inst.SyncOpenCodeLaunchID()
 	}
-	// Sync an Antigravity conversation ID from tmux env or local cache if
-	// background status polling has not persisted it yet. A workspace binding
-	// needs two sightings, so poll briefly instead of giving up after one scan.
-	if inst.Tool == "antigravity" && inst.AntigravitySessionID == "" && inst.Exists() {
-		inst.WaitForAntigravitySession(session.AntigravityConfirmWait)
+	// Sync an Antigravity conversation ID from the live process, tmux env, or
+	// local cache before forking. An already-bound session still runs one sync
+	// so a recent in-pane /clear or /resume is reflected before /fork targets it.
+	if inst.Tool == "antigravity" && inst.Exists() {
+		if inst.AntigravitySessionID == "" {
+			inst.WaitForAntigravitySession(session.AntigravityConfirmWait)
+		} else {
+			inst.SyncAntigravitySessionID()
+		}
 	}
 
 	// Verify it can be forked.
@@ -725,13 +729,10 @@ func handleSessionFork(profile string, args []string) {
 	// Apply sandbox config if requested.
 	if *sandbox {
 		forkedInst.Sandbox = session.NewSandboxConfig(*sandboxImage)
-		if forkedInst.Tool == "pi" {
-			// The fork's command was built before it had a sandbox: a sandboxed pi
-			// never exports the host socket.
-			if err := inst.RebuildPiForkCommand(forkedInst); err != nil {
-				out.Error(fmt.Sprintf("failed to rebuild the fork command: %v", err), ErrCodeInvalidOperation)
-				exitCLI(1)
-			}
+		// The fork's command was built before it had a sandbox.
+		if err := inst.RebuildForkForSandbox(forkedInst); err != nil {
+			out.Error(fmt.Sprintf("failed to rebuild the fork command: %v", err), ErrCodeInvalidOperation)
+			exitCLI(1)
 		}
 	}
 
@@ -868,7 +869,8 @@ const (
 	// narrow "we could not tell" bucket, not the catch-all it used to be:
 	// a send only lands here when the payload is small enough that the
 	// canonical-overflow failure mode cannot apply and it carries no token
-	// distinctive enough to look for in the pane.
+	// distinctive enough to look for in the pane. With an error it is a message
+	// whose one Enter went out while the input box went on showing it.
 	deliveryUnverified = "unverified"
 	// deliveryDelivered: the message body reached the target pane and Enter
 	// was sent, and nothing positive was observed either way afterwards —
@@ -893,8 +895,8 @@ const (
 	// deliveryPaneGone: the target pane disappeared during verification.
 	// Positive evidence: nonzero exit.
 	deliveryPaneGone = "pane_gone"
-	// deliveryTypedNotSubmitted: the message body is still sitting unsent in
-	// the composer after the bounded Enter-retry budget (issue #1413).
+	// deliveryTypedNotSubmitted: the message body is in the composer and no
+	// Enter went out for it (issue #1413).
 	deliveryTypedNotSubmitted = "typed_not_submitted"
 	// deliveryNoEvidence: no positive delivery signal was ever observed
 	// (issue #876 silent-drop classification).
@@ -912,6 +914,10 @@ const (
 	// submission, another session owning the identity, the acceptance lock
 	// held by another send). Nothing was typed, so a retry is safe.
 	deliveryAcceptanceRefused = "acceptance_refused"
+	// deliveryNotReady: no input sent because the target never became ready
+	// within the readiness budget. The wait only reads the pane and ends
+	// before the first keystroke, so a retry is safe.
+	deliveryNotReady = "not_ready"
 	// deliveryQueued: the message was typed and Entered once, and the
 	// target's hook-driven status reports it mid-turn (issue #2033). Claude
 	// holds such input as a queued message and takes it up when the turn

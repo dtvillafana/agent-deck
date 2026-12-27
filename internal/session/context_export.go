@@ -17,9 +17,10 @@ import (
 )
 
 // ContextExportOptions bounds a read-only context export. SessionID may be
-// supplied for Pi; when empty, ExportContext reads the exact ID from Pi's
-// instance-scoped session header. A zero MaxBytes uses DefaultHandoffMaxChars
-// (a byte budget, despite the historical field name).
+// supplied for Pi or checked against Antigravity's bound conversation.
+// An empty Pi ID is resolved from the instance-scoped session header.
+// A zero MaxBytes uses DefaultHandoffMaxChars (a byte budget, despite the
+// historical field name).
 type ContextExportOptions struct {
 	SessionID string
 	MaxBytes  int
@@ -58,8 +59,8 @@ type ContextArtifact struct {
 	Truncated     bool   `json:"truncated"`
 }
 
-// ContextManifest is the common, serializable contract for Claude, Codex and
-// Pi read-only exports. A native export retains the source artifact format;
+// ContextManifest is the common, serializable contract for read-only
+// context exports. A native export retains the source artifact format;
 // callers performing a cross-harness handoff must label it transferred rather
 // than presenting it as native resume.
 type ContextManifest struct {
@@ -103,8 +104,25 @@ func exportContext(inst *Instance, opts ContextExportOptions, portable bool) (*C
 		return exportClaudeContext(inst, opts.MaxBytes, portable, opts.CurrentPrompt, opts.IncludeToolOutput)
 	case IsCodexCompatible(inst.Tool):
 		return exportCodexContext(inst, opts.MaxBytes, portable, opts.CurrentPrompt, opts.IncludeToolOutput)
-	case IsAntigravityCompatible(inst.Tool):
-		return exportAntigravityContext(inst, opts.SessionID, opts.MaxBytes, opts.CurrentPrompt, opts.IncludeToolOutput)
+	case IsAntigravityCompatible(inst.Tool) || inst.Tool == "agy":
+		if !portable {
+			return exportAntigravityContext(inst, opts.SessionID, opts.MaxBytes, false)
+		}
+		budget := opts.MaxBytes
+		if budget <= 0 {
+			budget = DefaultHandoffMaxChars
+		}
+		budget -= len(continuationPromptBlock(opts.CurrentPrompt))
+		if budget <= 0 {
+			return nil, ErrHandoffBudgetTooSmall
+		}
+		export, err := exportSwitchAntigravityContext(inst, opts.SessionID, budget, true)
+		if !errors.Is(err, errNoExactContextArtifact) {
+			return export, err
+		}
+		// Older agy sessions have only a database. Never bypass an unsafe,
+		// unreadable or mismatched transcript by reading a different store.
+		return exportAntigravityDatabase(inst, opts.SessionID, opts.MaxBytes, opts.CurrentPrompt, opts.IncludeToolOutput)
 	case IsDevinCompatible(inst.Tool):
 		return exportDevinContext(inst, opts.SessionID, opts.MaxBytes, opts.CurrentPrompt, opts.IncludeToolOutput)
 	case inst.Tool == "gemini":

@@ -2833,8 +2833,13 @@ output as last time: nothing is sent and no tokens are spent. Changed: the
 conductor gets one message with the change, the do: text and the ask_first
 list. The output is marked seen only after that send was delivered.
 
+Fixed reminders use at: instead of a check. Use HH:MM, Sun HH:MM,
+Mon-Fri HH:MM or YYYY-MM-DD HH:MM followed by an IANA zone.
+With --at, omitting the zone saves the host zone at creation.
+
 Commands:
   list                        Orders, their state and wakes today [--json]
+  add <name> --at TIME        Add a reminder [--do TEXT] [--ask-first LIST] [--expires YYYY-MM-DD]
   add <name> --check CMD      Add an order [--every 15m] [--active "08:00-22:00 Europe/Berlin"]
                               [--do TEXT] [--ask-first LIST] [--max-wakes-per-day 6] [--expires YYYY-MM-DD]
   pause <name>                Stop checking an order (kept in the file)
@@ -2860,12 +2865,14 @@ Usage of orders add:
     	active hours, e.g. "08:00-22:00 Europe/Berlin"
   -ask-first string
     	actions the conductor must ask the owner before (comma list)
+  -at string
+    	reminder time, e.g. Mon-Fri 09:00 Europe/Berlin
   -check string
-    	shell command whose output is watched (required)
+    	shell command whose output is watched
   -conductor string
     	conductor name
   -do string
-    	what the conductor should do when the output changes
+    	what the conductor should do on wake
   -every string
     	how often: 15m, 2h, 1d (default "15m")
   -expires string
@@ -3561,6 +3568,7 @@ Run commands: agent-deck remote <name> <command> [arguments]
   recall timeline/follow/search/sessions/show/context/export/status, events follow, session send-status,
   session queue list/release/cancel (queue entry IDs; --json supported),
   session send-keys <id|title> --named-key KEY | --text TEXT | --enter (one key per call; Escape interrupts),
+  session command <id|title> "/model <model>" [--json] [--timeout D] [--wait-idle D] (/model only),
   session ownership inspect <id> [--json] (read-only receipt),
   triggers (read-only list: --session/--kind/--health/--all/--json),
   events publish forwards the Mac app's replies only (macapp.open.ack, macapp.browser.response,
@@ -5007,7 +5015,7 @@ Examples:
   for idle. send-status and delivery events upgrade the verdict when evidence arrives.
   The send is watched until its text lands in
   the transcript (state landed, landed_row_id). A refusal before typing (composer_blocked,
-  target_busy) is retried with a doubling wait capped at 1m; after the 30m budget the send
+  target_busy, not_ready) is retried with a doubling wait capped at 1m; after the 30m budget the send
   fails with a reason, and a sender session gets the failure in its inbox.
   Exit 0 queued, 1 failed at once (e.g. target not running).
 --idempotency-key KEY (queued sends only): a repeat with the same key, target and text returns
@@ -5040,7 +5048,9 @@ with reason, target_status, attempts, and landed_row_id/landed_at once the text 
 in the transcript (the row id recall timeline/follow use). Exit 0 when found, 2 for an unknown id.
 
 landed is reported only on transcript evidence (a user row, or a queued message absorbed
-into the turn). failed means nothing was typed, so resending is safe. A send whose outcome
+into the turn). failed means not delivered: resending is safe only when nothing was typed. With
+the reason "typed, not submitted" the text may still be in the input box: look at the session
+before you send it again. A send whose outcome
 could not be proven settles as typed/submitted (settled: true) and is never typed again.
 uncertain means the attempt left no evidence (the delivering child left no result, as when the
 worker restarted mid-send): it may or may not have been typed, is never typed again, and lands
@@ -5261,7 +5271,7 @@ Options:
 Usage: agent-deck session switch <id|title> --to-harness <harness> [--to-account <account>]
 
 Switch a session through the common source-preserving backend.
-Same-harness native switches are supported where verified; cross-harness directions create fresh targets and wait for native readiness evidence.
+Claude and Codex resume natively within the same harness. Other supported switches create a fresh target and wait for readiness, including same-harness handoffs.
 Configured account presence is reported; OAuth authentication is never verified here.
 Portable handoff sources and fresh targets: every built-in agent harness (Claude, Codex, Pi, Gemini, OpenCode/OpenCode 2, OMP, Hermes, Kimi, Copilot, Crush, Muse, Cursor, Antigravity, Devin, DeepSeek). DeepSeek is a source only.
 Tool output is omitted by default; --include-tool-output opts into a redacted 2000-byte tail.
@@ -5292,7 +5302,7 @@ process's pid and log file and exits 0; the switch's own result is in the log.
   -to-account string
     	Target configured account slot; empty means the target default
   -to-harness string
-    	Target harness (claude, codex, pi, …); empty keeps the source harness
+    	Target harness (agy is an alias for antigravity). Empty keeps the source harness
 ```
 
 ## agent-deck session switch-account
@@ -5362,23 +5372,24 @@ Usage: agent-deck session switch-preview <id|title> [options]
 
 Show a read-only preview of what switching a session's account or harness
 would do: capability level, context fidelity, and any preflight refusals.
-Nothing is mutated. Native execution is separate; cross-harness output is plan-only until lifecycle/readiness integration lands.
+This command is read-only. Use session switch to execute a confirmed transfer.
 
 Capability levels:
-  native-resume    Same-harness Claude→Claude: exact copy + claude --resume
-  transcript-tail  Cross-harness between any built-in harnesses (Claude, Codex, Pi, Gemini, OpenCode/OpenCode 2, OMP, Hermes, Kimi, Copilot, Crush, Muse, Cursor, Antigravity, Devin; DeepSeek as a source only): budgeted structured handoff (lossy)
+  native-resume    Claude→Claude or Codex→Codex: exact copy and native resume
+  transcript-tail  Other supported switches, including within one harness: budgeted structured handoff (lossy)
+                  Claude, Codex, Pi, Gemini, OpenCode/OpenCode 2, OMP, Hermes, Kimi, Copilot, Crush, Muse, Cursor, Antigravity, Devin; DeepSeek as a source only.
                   Tool output is omitted unless --include-tool-output; --message/--include-tool-output are host-local and not forwarded by remote switch-preview.
   unsupported      No switch path (shell, unsupported custom tools, unreadable storage formats)
 
 Execution labels:
   supported        Native same-harness executor exists
   handoff-only     Use Claude→Codex handoff; this is not native resume
-  planned          Launch plan only; target lifecycle/readiness executor is not implemented
+  planned          Fresh target plan requiring confirmation and native readiness evidence
   unsupported      No executor exists
 
 Account status labels:
   configured  Slot present in config.toml (live auth not checked)
-  unknown     Slot absent from config.toml — switch would be refused
+  unknown     Missing named slot or unverified default identity for Pi and Antigravity
 
 Options:
   -include-tool-output
@@ -5390,9 +5401,9 @@ Options:
   -message string
     	Optional next request used for preview selection; the request text is not printed (host-local)
   -to-account string
-    	Target named account slot (must have a config_dir in config.toml)
+    	Target configured account slot; empty means the target default
   -to-harness string
-    	Target harness (claude, codex, …). Defaults to source harness.
+    	Target harness (agy is an alias for antigravity). Defaults to source harness.
 
 Examples:
   agent-deck session switch-preview my-project --to-account work

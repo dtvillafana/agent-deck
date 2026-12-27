@@ -342,8 +342,8 @@ func exportOMPContext(inst *Instance, maxBytes int, currentPrompt string, includ
 
 // --- Antigravity CLI --------------------------------------------------------
 
-func exportAntigravityContext(inst *Instance, expectedID string, maxBytes int, currentPrompt string, includeToolOutput bool) (*ContextExport, error) {
-	if inst == nil || !IsAntigravityCompatible(inst.Tool) {
+func exportAntigravityDatabase(inst *Instance, expectedID string, maxBytes int, currentPrompt string, includeToolOutput bool) (*ContextExport, error) {
+	if inst == nil || canonicalSwitchHarness(inst.Tool) != "antigravity" {
 		return nil, fmt.Errorf("Antigravity context export requires an Antigravity session")
 	}
 	id := strings.TrimSpace(expectedID)
@@ -412,7 +412,12 @@ func exportAntigravityContext(inst *Instance, expectedID string, maxBytes int, c
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read Antigravity steps: %w", err)
 	}
-	return exportParsedPortable(inst, id, path, "antigravity-conversations-sqlite", sourceData.Bytes(), parser.items, maxBytes, currentPrompt, includeToolOutput)
+	export, err := exportParsedPortable(inst, id, path, "antigravity-conversations-sqlite", sourceData.Bytes(), parser.items, maxBytes, currentPrompt, includeToolOutput)
+	if err != nil {
+		return nil, err
+	}
+	export.Manifest.Continuity = "transferred"
+	return export, nil
 }
 
 // protoFirstBytes returns the first length-delimited field `want` from a

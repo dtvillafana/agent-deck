@@ -19,7 +19,7 @@ import (
 // value means the target default only where the preview says that is valid).
 func handleSessionSwitch(profile string, args []string) {
 	fs := flag.NewFlagSet("session switch", flag.ContinueOnError)
-	toHarness := fs.String("to-harness", "", "Target harness (claude, codex, pi, …); empty keeps the source harness")
+	toHarness := fs.String("to-harness", "", "Target harness (agy is an alias for antigravity). Empty keeps the source harness")
 	toAccount := fs.String("to-account", "", "Target configured account slot; empty means the target default")
 	maxBytes := fs.Int("max-bytes", session.DefaultHandoffMaxChars, "Maximum transferred context bytes for cross-harness handoff")
 	message := fs.String("message", "", "Optional next request appended unchanged to a cross-harness handoff so the target continues immediately (host-local; remote switch does not forward it)")
@@ -35,7 +35,7 @@ func handleSessionSwitch(profile string, args []string) {
 		fmt.Println("Usage: agent-deck session switch <id|title> --to-harness <harness> [--to-account <account>]")
 		fmt.Println()
 		fmt.Println("Switch a session through the common source-preserving backend.")
-		fmt.Println("Same-harness native switches are supported where verified; cross-harness directions create fresh targets and wait for native readiness evidence.")
+		fmt.Println("Claude and Codex resume natively within the same harness. Other supported switches create a fresh target and wait for readiness, including same-harness handoffs.")
 		fmt.Println("Configured account presence is reported; OAuth authentication is never verified here.")
 		fmt.Println("Portable handoff sources and fresh targets: every built-in agent harness (Claude, Codex, Pi, Gemini, OpenCode/OpenCode 2, OMP, Hermes, Kimi, Copilot, Crush, Muse, Cursor, Antigravity, Devin, DeepSeek). DeepSeek is a source only.")
 		fmt.Println("Tool output is omitted by default; --include-tool-output opts into a redacted 2000-byte tail.")
@@ -80,6 +80,11 @@ func handleSessionSwitch(profile string, args []string) {
 	preview := session.PreviewSwitchWithOptions(cfg, inst, target, session.SwitchPreviewOptions{
 		MaxBytes: *maxBytes, CurrentPrompt: *message, IncludeToolOutput: *includeToolOutput,
 	}, &sourceSnapshot)
+	if preview.Refusal != nil && (session.CanonicalSwitchHarnessForUI(inst.Tool) == "antigravity" || preview.TargetHarness == "antigravity") {
+		out.Error(fmt.Sprintf("switch refused [%s]: %s", preview.Refusal.Code, preview.Refusal.Message), ErrCodeInvalidOperation)
+		exitCLI(1)
+		return
+	}
 	var result *session.HarnessSwitchResult
 	var crossResult *session.CrossHarnessSwitchResult
 	var oldPIDs []int

@@ -171,7 +171,7 @@ type SwitchPreview struct {
 	SourceAccount     string // current account slot (empty = default/unset)
 	SourceAccountDir  string // resolved config dir for the source account
 	SourceAccountStat AccountStatus
-	SourceSessionID   string // ClaudeSessionID or CodexSessionID
+	SourceSessionID   string // exact source conversation identity
 	SourceProjectPath string
 	SourceIsRemote    bool // true for --ssh sessions
 
@@ -252,6 +252,9 @@ func PreviewSwitchWithOptions(cfg *UserConfig, inst *Instance, target SwitchPrev
 	if targetHarness == "" {
 		targetHarness = inst.Tool // default: same harness
 	}
+	if canonicalSwitchHarness(targetHarness) == "antigravity" {
+		targetHarness = "antigravity"
+	}
 	targetAccount := strings.TrimSpace(target.Account)
 
 	preview := &SwitchPreview{
@@ -286,6 +289,8 @@ func PreviewSwitchWithOptions(cfg *UserConfig, inst *Instance, target SwitchPrev
 			// Empty account = default/global; the resolved dir is still valid.
 			preview.SourceAccountStat = AccountStatusConfigured
 		}
+	} else if canonicalSwitchHarness(inst.Tool) == "antigravity" {
+		preview.SourceAccountStat = AccountStatusUnknown
 	} else if inst.Tool == "pi" {
 		// Pi has no named-account abstraction in this integration. Empty is
 		// the factual default/unknown state, never a verified identity claim.
@@ -339,16 +344,20 @@ func PreviewSwitchWithOptions(cfg *UserConfig, inst *Instance, target SwitchPrev
 
 	// Unknown target account: refuse before checking conversation state.
 	if targetAccount != "" && targetStat == AccountStatusUnknown {
-		available := ConfiguredAccountNames(cfg)
+		available := ConfiguredAccountNamesForHarness(cfg, targetHarness)
 		hint := "none configured"
 		if len(available) > 0 {
 			hint = strings.Join(available, ", ")
 		}
+		key := "config_dir"
+		if targetHarness == "antigravity" {
+			key = "data_dir"
+		}
 		preview.Refusal = &SwitchRefusal{
 			Code: "unknown-account",
 			Message: fmt.Sprintf(
-				"account %q has no [profiles.%s.%s].config_dir in config.toml (configured accounts: %s)",
-				targetAccount, targetAccount, targetHarness, hint),
+				"account %q has no [profiles.%s.%s].%s in config.toml (configured accounts: %s)",
+				targetAccount, targetAccount, targetHarness, key, hint),
 		}
 		return preview
 	}
@@ -411,10 +420,21 @@ func PreviewSwitchWithOptions(cfg *UserConfig, inst *Instance, target SwitchPrev
 			return preview
 		}
 		if planErr != nil {
+			if canonicalSwitchHarness(inst.Tool) == "antigravity" || targetHarness == "antigravity" {
+				preview.Refusal = &SwitchRefusal{
+					Code:    "context-export-failed",
+					Message: "cross-harness launch plan unavailable: " + planErr.Error(),
+				}
+				return preview
+			}
 			preview.Warnings = append(preview.Warnings, "cross-harness launch plan unavailable: "+planErr.Error())
 		} else {
 			preview.LaunchPlan = plan
-			preview.Fidelity.Exclusions = append(append([]string(nil), plan.Cautions...), preview.Fidelity.Exclusions...)
+			if canonicalSwitchHarness(inst.Tool) == "antigravity" {
+				preview.Fidelity.Exclusions = append(preview.Fidelity.Exclusions, plan.Fidelity.Exclusions...)
+			} else {
+				preview.Fidelity.Exclusions = append(append([]string(nil), plan.Cautions...), preview.Fidelity.Exclusions...)
+			}
 		}
 	}
 
@@ -479,13 +499,18 @@ func resolveSourceSessionID(inst *Instance) string {
 	if inst == nil {
 		return ""
 	}
+	if canonicalSwitchHarness(inst.Tool) == "antigravity" {
+		// Command selectors and stale IDs from other tools are not bindings.
+		inst.mu.RLock()
+		id := inst.AntigravitySessionID
+		inst.mu.RUnlock()
+		return antigravityValidConversationID(id)
+	}
 	switch {
 	case IsClaudeCompatible(inst.Tool):
 		return strings.TrimSpace(inst.ClaudeSessionID)
 	case IsCodexCompatible(inst.Tool):
 		return strings.TrimSpace(inst.CodexSessionID)
-	case IsAntigravityCompatible(inst.Tool):
-		return inst.effectiveAntigravitySessionID()
 	case IsDevinCompatible(inst.Tool):
 		return strings.TrimSpace(inst.DevinSessionID)
 	case inst.Tool == "gemini":
@@ -591,9 +616,8 @@ func ConfiguredAccountNamesForHarness(cfg *UserConfig, harness string) []string 
 
 func resolveTargetAccountInfo(cfg *UserConfig, harness, account string) (dir string, status AccountStatus) {
 	if account == "" {
-		// Pi has no named-account semantics; even its default is not an
-		// authentication assertion. Other harnesses may use their default.
-		if harness == "pi" {
+		// A default-only target makes no claim about authentication.
+		if harness == "pi" || canonicalSwitchHarness(harness) == "antigravity" {
 			return "", AccountStatusUnknown
 		}
 		return "", AccountStatusConfigured
@@ -622,7 +646,7 @@ func resolveTargetAccountInfo(cfg *UserConfig, harness, account string) (dir str
 		if cfg == nil {
 			return "", AccountStatusUnknown
 		}
-		d := cfg.GetProfileAntigravityDataDir(account)
+		d := antigravityAbsoluteDataDir(cfg.GetProfileAntigravityDataDir(account))
 		if d == "" {
 			return "", AccountStatusUnknown
 		}
