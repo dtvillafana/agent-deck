@@ -143,7 +143,7 @@ func trustedOpenCodeTransferProject(path string) (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf("OpenCode chat import requires project %q in the destination's [security] trusted_folders", path)
+	return "", fmt.Errorf("OpenCode chat import requires [security] trusted_folders even with auto_trust_folders enabled; if you trust %q and its contents, run `agent-deck config trust-folder .` in that directory on the destination, then retry", real)
 }
 
 func (w *transferArtifactInstaller) importOpenCodeTransfer(inst *Instance, data []byte) error {

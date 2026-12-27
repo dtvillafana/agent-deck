@@ -99,6 +99,46 @@ func TestInstallDefaultsCLI_FreshInstallGetsSafeValues(t *testing.T) {
 	}
 }
 
+func TestConfigTrustFolderForOpenCodeMove(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess CLI test skipped in short mode")
+	}
+	home, env := installDefaultsCLIHome(t)
+	project := filepath.Join(home, "example repo")
+	if err := os.Mkdir(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(home, ".agent-deck", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const original = "[security]\nauto_trust_folders = true\ntrusted_folders = [\"/other\"] # keep\n"
+	if err := os.WriteFile(config, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"", "/", config, project + "/missing", project + "/$UNSET_PATH"} {
+		if _, _, code := runAgentDeckEnv(t, home, "", env, "config", "trust-folder", invalid); code == 0 {
+			t.Fatalf("accepted invalid directory %q", invalid)
+		}
+	}
+	if data, err := os.ReadFile(config); err != nil || string(data) != original {
+		t.Fatalf("invalid argument changed config: %q, %v", data, err)
+	}
+	for range 2 {
+		if _, stderr, code := runAgentDeckEnv(t, home, "", env, "config", "trust-folder", project); code != 0 {
+			t.Fatalf("config trust-folder: exit %d: %s", code, stderr)
+		}
+	}
+	real, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(original, `"/other"`, `"/other", "`+real+`"`, 1)
+	if data, err := os.ReadFile(config); err != nil || string(data) != want {
+		t.Fatalf("expected one explicit grant in legacy config, got %q, %v", data, err)
+	}
+}
+
 // add --trust-folder puts the folder into [security] trusted_folders.
 func TestInstallDefaultsCLI_AddTrustFolder(t *testing.T) {
 	if testing.Short() {

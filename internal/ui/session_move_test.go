@@ -366,6 +366,19 @@ func TestSessionMoveDefersBusyPromptUntilOpenConfirmationCloses(t *testing.T) {
 	}
 }
 
+func TestSessionMoveLongErrorKeepsRecoveryVisible(t *testing.T) {
+	withTempAgentDeckHome(t, "")
+	home := NewHome()
+	home.width, home.height = 80, 24
+	intent := sessionMoveIntent{direction: moveSessionToRemote, remoteName: "lab", localSessionID: "moving-1", title: "work"}
+	err := errors.New("remote \"lab\" cannot receive \"work\": OpenCode import requires [security] trusted_folders; \x1b[31mrun agent-deck config trust-folder .")
+	_, _ = home.handleSessionMoveResult(sessionMoveResultMsg{intent: intent, err: err})
+	body := home.confirmDialog.noticeBody
+	if home.confirmDialog.GetConfirmType() != ConfirmNotice || !strings.Contains(body, "agent-deck config trust-folder .") || strings.Contains(body, "\x1b") {
+		t.Fatalf("missing or unsafe move recovery notice: %q", body)
+	}
+}
+
 func TestSessionMoveUnresolvedShowsRetryIDUntilDismissed(t *testing.T) {
 	withTempAgentDeckHome(t, "")
 	home := NewHome()

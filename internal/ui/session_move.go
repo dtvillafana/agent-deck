@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/termtext"
@@ -199,13 +200,17 @@ func (h *Home) handleSessionMoveResult(msg sessionMoveResultMsg) (tea.Model, tea
 		h.noteRemoteActionSettled(msg.intent.remoteName)
 	}
 	if msg.err != nil {
-		h.setError(fmt.Errorf("failed to move %q: %w", msg.intent.title, msg.err))
+		moveErr := fmt.Errorf("failed to move %q: %w", msg.intent.title, msg.err)
+		h.setError(moveErr)
 		if unresolved != nil {
 			// The footer clears after five seconds. Keep the retry ID available
 			// until the user dismisses it, even if another dialog is open.
 			h.showMoveWarnings("Move outcome unknown", fmt.Sprintf(
 				"Leave %q stopped. Retry the same move from %s to %s in the CLI with:\n\n--transfer-id %s",
 				termtext.CleanField(msg.intent.title), termtext.CleanField(msg.intent.fromLabel()), termtext.CleanField(msg.intent.toLabel()), unresolved.TransferID))
+		} else if text := termtext.CleanField(moveErr.Error()); h.width > 0 && lipgloss.Width("⚠ "+text) > h.width {
+			// Recovery instructions at the end of a refusal can fall off the footer.
+			h.showMoveWarnings("Move failed", text)
 		}
 		if msg.intent.direction == moveSessionFromRemote {
 			return h, h.fetchRemoteSessions

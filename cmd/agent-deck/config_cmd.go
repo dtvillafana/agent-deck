@@ -27,6 +27,8 @@ func handleConfig(profile string, args []string) {
 		handleConfigGet(args[1:])
 	case "set":
 		handleConfigSet(args[1:])
+	case "trust-folder":
+		handleConfigTrustFolder(args[1:])
 	case "schema":
 		handleConfigSchema(args[1:])
 	case "help", "--help", "-h":
@@ -43,6 +45,7 @@ func printConfigHelp() {
 	fmt.Println("Usage: agent-deck config show --effective [path] [--json]")
 	fmt.Println("       agent-deck config get <key> [--json]")
 	fmt.Println("       agent-deck config set <key> <value> [--yes] [--json]")
+	fmt.Println("       agent-deck config trust-folder <path> [--json]")
 	fmt.Println("       agent-deck config schema [--json]")
 	fmt.Println()
 	fmt.Println("Commands:")
@@ -51,6 +54,8 @@ func printConfigHelp() {
 	fmt.Println("                            prints the value read back. Lists are comma-separated.")
 	fmt.Println("                            Turning on a key that needs consent (macapp.plugins) asks")
 	fmt.Println("                            [y/N] in a terminal; --yes (-y) gives the consent otherwise.")
+	fmt.Println("  trust-folder <path>       Trust an existing directory and its descendants on this host")
+	fmt.Println("                            without creating a session (for example, before an OpenCode move).")
 	fmt.Println("  schema                    Every settable key: section, label, help, type, allowed values,")
 	fmt.Println("                            default, restart_required. The keys are the TUI Settings rows")
 	fmt.Println("                            plus recall.enabled, macapp.*, core.daemon (docs/macapp-core.md).")
@@ -224,6 +229,39 @@ func handleConfigGet(args []string) {
 		exitCLI(1)
 	}
 	printConfigValue(k, k.Get(cfg), *jsonOutput)
+}
+
+func handleConfigTrustFolder(args []string) {
+	fs, jsonOutput := newConfigFlagSet("config trust-folder")
+	fs.Usage = func() {
+		fmt.Println("Usage: agent-deck config trust-folder <path> [--json]")
+		fmt.Println("Add an existing directory and its descendants to this host's [security] trusted_folders.")
+	}
+	parseConfigFlags(fs, args)
+	out := NewCLIOutput(*jsonOutput, false)
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		out.Error("usage: agent-deck config trust-folder <path> [--json]", ErrCodeInvalidOperation)
+		exitCLI(2)
+	}
+	// Resolve the literal directory first. The trust list trims whitespace and
+	// expands variables on read; never turn a grant into one for a different path.
+	dir, err := filepath.EvalSymlinks(fs.Arg(0))
+	if err == nil {
+		dir, err = filepath.Abs(dir)
+	}
+	if err != nil || filepath.Dir(dir) == dir || strings.TrimSpace(dir) != dir || strings.Contains(dir, "$") {
+		out.Error("expected an existing directory other than root, without variables or trailing whitespace", ErrCodeInvalidOperation)
+		exitCLI(2)
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		out.Error(fmt.Sprintf("not a directory: %q", dir), ErrCodeInvalidOperation)
+		exitCLI(2)
+	}
+	if err := session.AddTrustedFolder(dir); err != nil {
+		out.Error(err.Error(), ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
+	out.Success(fmt.Sprintf("Trusted %q and its descendants on this host", dir), map[string]string{"path": dir})
 }
 
 func handleConfigSet(args []string) {

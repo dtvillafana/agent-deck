@@ -170,14 +170,14 @@ esac
 		TransferID: bundle.TransferID, SessionID: inst.ID, Title: inst.Title,
 		ProjectPath: project, Tool: inst.Tool, ArtifactCount: 1, OpenCodeExport: true,
 	}
-	if _, err := PreflightSessionTransferImport(dst, preflight); err == nil || !strings.Contains(err.Error(), "trusted_folders") {
+	if _, err := PreflightSessionTransferImport(dst, preflight); err == nil || !strings.Contains(err.Error(), "trusted_folders") ||
+		!strings.Contains(err.Error(), "agent-deck config trust-folder .") || !strings.Contains(err.Error(), canonicalProject) {
 		t.Fatalf("untrusted native preflight = %v", err)
 	}
 	if _, err := ImportSessionTransferBundle(dst, bundle); err == nil || !strings.Contains(err.Error(), "trusted_folders") {
 		t.Fatalf("untrusted native import = %v", err)
 	}
-	cfg.Security.TrustedFolders = []string{project}
-	if err := SaveUserConfig(cfg); err != nil {
+	if err := AddTrustedFolder(project); err != nil {
 		t.Fatal(err)
 	}
 	ClearUserConfigCache()

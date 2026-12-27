@@ -1320,6 +1320,8 @@ The move uses `session transfer-preflight` to check the destination and `session
 
 OpenCode 2 moves the selected chat through its native export/import commands and requires OpenCode 2 on both hosts and the project or a parent directory in the destination's `[security] trusted_folders`. Claude Code, Codex, Gemini CLI, Pi, and Oh My Pi move their transcript files; Oh My Pi chats that reference external image data are refused. The project must be outside the destination's Agent Deck and harness data directories. New files use `0600` instead of the source permissions. Only shell sessions can move without history. A failed export or confirmed import failure triggers a restart attempt for a previously running source; it cannot restore a cancelled command or turn. If the import outcome is unknown in either direction, the source stays stopped. Retry with the `--transfer-id` shown in the error before starting either copy. With `--json`, the error code is `TRANSFER_UNRESOLVED` and `transfer_id` contains the retry ID.
 
+For an OpenCode 2 move, `auto_trust_folders` alone does not authorize import. If you trust the project and its subdirectories, run `agent-deck config trust-folder .` from the project directory on the destination, then retry.
+
 ## Profile Commands
 
 Select a profile with `-p <name>` before the command or set `AGENTDECK_PROFILE`.

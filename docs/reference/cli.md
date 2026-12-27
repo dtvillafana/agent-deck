@@ -34,6 +34,7 @@ For task-oriented examples see the [CLI guide](../../skills/agent-deck/reference
   - [`config schema`](#agent-deck-config-schema)
   - [`config set`](#agent-deck-config-set)
   - [`config show`](#agent-deck-config-show)
+  - [`config trust-folder`](#agent-deck-config-trust-folder)
 - [`connect`](#agent-deck-connect)
   - [`connect audit`](#agent-deck-connect-audit)
   - [`connect grok-bot`](#agent-deck-connect-grok-bot)
@@ -1129,6 +1130,7 @@ With --reply-id the retire count advances only once --ack confirms the send.
 Usage: agent-deck config show --effective [path] [--json]
        agent-deck config get <key> [--json]
        agent-deck config set <key> <value> [--yes] [--json]
+       agent-deck config trust-folder <path> [--json]
        agent-deck config schema [--json]
 
 Commands:
@@ -1137,6 +1139,8 @@ Commands:
                             prints the value read back. Lists are comma-separated.
                             Turning on a key that needs consent (macapp.plugins) asks
                             [y/N] in a terminal; --yes (-y) gives the consent otherwise.
+  trust-folder <path>       Trust an existing directory and its descendants on this host
+                            without creating a session (for example, before an OpenCode move).
   schema                    Every settable key: section, label, help, type, allowed values,
                             default, restart_required. The keys are the TUI Settings rows
                             plus recall.enabled, macapp.*, core.daemon (docs/macapp-core.md).
@@ -1193,6 +1197,13 @@ Usage of config set:
 
 ```text
 Usage: agent-deck config show --effective [path] [--json]
+```
+
+## agent-deck config trust-folder
+
+```text
+Usage: agent-deck config trust-folder <path> [--json]
+Add an existing directory and its descendants to this host's [security] trusted_folders.
 ```
 
 ## agent-deck connect
