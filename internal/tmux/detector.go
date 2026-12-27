@@ -39,18 +39,7 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 		//   - Pulse spinner: █ ▓ ▒ ░ (spinner.Pulse, 125ms cycle)
 		//   - Task strings: "Thinking...", "Generating...", "Building tool call...",
 		//     "Waiting for tool response...", "Loading..."
-		if d.hasOpencodeBusyIndicator(content) {
-			return false
-		}
-		// Idle: check for opencode-specific prompt patterns
-		// "press enter to send" only appears when idle (help bar text)
-		// "Ask anything" is the input placeholder
-		return strings.Contains(content, "press enter to send") ||
-			strings.Contains(content, "Ask anything") ||
-			strings.Contains(content, "open code") ||
-			strings.Contains(content, "enter submit") ||
-			strings.Contains(content, "esc dismiss") ||
-			d.hasLineEndingWith(content, ">")
+		return d.hasOpenCodePrompt(content)
 
 	case "gemini":
 		return d.hasGeminiPrompt(content)
@@ -1134,15 +1123,10 @@ func (d *PromptDetector) hasShellPrompt(content string) bool {
 	return false
 }
 
-// hasOpencodeBusyIndicator checks if opencode's TUI shows signs of active processing.
-// OpenCode uses a Bubble Tea TUI with these busy signals:
-//   - Help bar: "esc interrupt" / "esc to exit" (only during processing)
-//   - Pulse spinner: █ ▓ ▒ ░ (cycles at 125ms)
-//   - Task text: "Thinking...", "Generating...", etc.
-func (d *PromptDetector) hasOpencodeBusyIndicator(content string) bool {
+func (d *PromptDetector) hasOpenCodePrompt(content string) bool {
 	// Authoritative busy indicators: always override prompt detection.
 	if strings.Contains(content, "esc interrupt") || strings.Contains(content, "esc to exit") {
-		return true
+		return false
 	}
 	// Authoritative busy task text.
 	busyStrings := []string{
@@ -1153,26 +1137,22 @@ func (d *PromptDetector) hasOpencodeBusyIndicator(content string) bool {
 	}
 	for _, s := range busyStrings {
 		if strings.Contains(content, s) {
-			return true
+			return false
 		}
 	}
-	// Pulse spinner chars: only indicate busy when no prompt-indicating strings
-	// are present. This prevents false positives when pulse chars appear in
-	// static UI elements (progress bars, decorative borders) alongside
-	// question tool prompts. (#255)
-	hasPromptIndicator := strings.Contains(content, "enter submit") ||
+	// A prompt can sit below a static progress bar (#255). After the first
+	// turn the empty composer loses the "Ask anything" placeholder.
+	if strings.Contains(content, "enter submit") ||
 		strings.Contains(content, "esc dismiss") ||
 		strings.Contains(content, "press enter to send") ||
-		strings.Contains(content, "Ask anything")
-	if !hasPromptIndicator {
-		pulseChars := []string{"█", "▓", "▒", "░"}
-		for _, ch := range pulseChars {
-			if strings.Contains(content, ch) {
-				return true
-			}
-		}
+		strings.Contains(content, "Ask anything") ||
+		(strings.Contains(content, "╹") && openCodeComposerEmpty(content)) {
+		return true
 	}
-	return false
+	if strings.ContainsAny(content, "█▓▒░") {
+		return false
+	}
+	return strings.Contains(content, "open code") || d.hasLineEndingWith(content, ">")
 }
 
 // =============================================================================
@@ -1393,7 +1373,34 @@ func hasOpenCodeComposer(content string, allowBusy bool) bool {
 // OpenCodeDialogOpen reports a dialog drawn over content (ANSI stripped), with
 // the composer possibly still visible around it. The dialog takes the keys.
 func OpenCodeDialogOpen(content string) bool {
-	return openCodeModalHeader.MatchString(content)
+	return strings.Contains(content, "    esc") && openCodeModalHeader.MatchString(content)
+}
+
+// openCodeComposerEmpty reports whether the composer is on screen and holds no
+// draft: every row above its last one ("Build · <model>") is a bare spine.
+// Text typed by automation would join a draft and submit both.
+func openCodeComposerEmpty(content string) bool {
+	content = StripANSI(content)
+	if !hasOpenCodeComposer(content, false) {
+		return false
+	}
+	lines := strings.Split(content, "\n")
+	border := len(lines) - 1
+	for border >= 0 && !openCodeFrameBorder(lines[border]) {
+		border--
+	}
+	// A blank row separates the composer from a transcript block above it,
+	// which draws the same spine.
+	for i := border - 2; i >= 0; i-- {
+		text, spine := strings.CutPrefix(strings.TrimSpace(lines[i]), "┃")
+		if !spine {
+			break
+		}
+		if strings.TrimSpace(text) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // openCodeFrameBorder matches the composer's bottom rule: a left spine and

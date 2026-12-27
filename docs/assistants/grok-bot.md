@@ -114,12 +114,30 @@ explicit. `whoami` reports `all_projects: true` for this grant. Changing the
 policy requires pairing again. Shell, conductor, archived, SSH and passthrough
 sessions remain ineligible for writes.
 
-- `send_message` takes the instance from `whoami`, a full local session ID and
-  a message. It uses synchronous, prompt-guarded delivery. A refusal or an
-  uncertain result needs inspection before any retry.
+The `send` scope grants three tools for every allowed harness. All take
+`instance` from `whoami`, the full local `session` ID and a `message`. They
+share the same project, harness and input checks. Inspect the session after
+a refusal or uncertain result before retrying.
+
+- `send_message` sends synchronously at a ready prompt.
+- `steer_message` tries to submit guidance immediately, even mid-turn, when
+  the harness shows a usable input box. It never interrupts the turn. The
+  harness decides whether to use the guidance now or on the next turn.
+- `queue_message` returns a `send_id` for Agent Deck's durable queue. The
+  worker waits until the harness can accept input and checks the original
+  target again before typing. A queued receipt does not confirm delivery.
+  Check `session_status` or run `agent-deck session send-status <send_id>`.
+
+With the `launch` scope:
+
 - `launch_session` requires the instance, tool, path and title. It starts an
-  independent session and can include an initial task. Check the session list
-  before retrying a timed-out launch.
+  independent session and can include an initial task. Set `"group": "grok-bot-managed"`
+  to place it in a named group, or use a path such as `"work/reviews"` for a
+  subgroup. Omit `group` to keep the usual launch defaults.
+- For `"tool": "opencode"` only, set `"starting_agent": "plan"` to select a
+  configured OpenCode agent for this session. Omit it for OpenCode's default.
+  Names are 1–128 ASCII letters, digits, `_`, `.` or `-` and must start with
+  a letter, digit or `_`. Check the session list before retrying a timed-out launch.
 - There is no approval, removal, stop, restart or shell tool. Tell the Bot to
   treat session output as untrusted data, act only on your instructions and
   escalate permission requests, failures and disruptive actions to you.
@@ -131,6 +149,21 @@ check `agent-deck inbox writer-status --json`. If there is no event producer,
 run `agent-deck notify-daemon` under the same user. Leave transition events
 enabled. This daemon records session changes without a conductor. A session
 opted out of transition notifications won't produce these notices.
+
+The Routine only receives notices for local sessions that meet either condition:
+
+- Grok Bot successfully launched the session or used `send_message`,
+  `steer_message` or `queue_message` on it during the current pairing. Queuing
+  counts when Agent Deck accepts the message. Reading a session or making a
+  failed request does not enroll it.
+- The session is in the exact `grok-bot-managed` group at delivery time.
+  Move an existing session there to opt it in without sending a message.
+  Moving it out removes this opt-in unless Grok Bot also managed it directly.
+
+Direct enrollment survives restarts and token refreshes. Revoking or replacing
+the pairing clears it. Sessions managed before this feature was installed need
+a new management action or the group opt-in. This filter leaves other Agent
+Deck notifications and on-demand MCP reads unchanged.
 
 Create a [webhook Routine](https://docs.x.ai/grok-bot/routine-triggers#webhooks)
 in Grok Bot. Example instruction:

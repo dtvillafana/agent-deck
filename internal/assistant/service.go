@@ -188,7 +188,7 @@ func (s *Service) Call(ctx context.Context, rec Record, name string, rawArgs jso
 		return Result{Err: &CallError{Code: code, Message: msg, Hint: hint}}
 	}
 
-	tool, ok := LookupTool(name)
+	tool, ok := s.lookupTool(name)
 	// Every call, refused or not, spends from the token's budget first, so
 	// a token cannot flood the audit log with unknown-tool, bad-argument or
 	// scope-missing calls.
@@ -244,7 +244,7 @@ func (s *Service) Call(ctx context.Context, rec Record, name string, rawArgs jso
 			return deny(CodeInvalid, err.Error(), "Escalate to the owner; do not try to bypass this refusal.")
 		}
 	}
-	data, _, err := s.runTool(ctx, rec, tool, args)
+	data, ref, err := s.runTool(ctx, rec, tool, args)
 	if err != nil {
 		var inv invalidArgs
 		if errors.As(err, &inv) {
@@ -263,6 +263,19 @@ func (s *Service) Call(ctx context.Context, rec Record, name string, rawArgs jso
 		}
 		m["instance"] = s.grok.instance()
 		m["profile"] = rec.Profile
+		if s.grok.Routine && tool.Write {
+			if tool.Name == ToolLaunchSession {
+				// runTool returns the requested title for launches. Only the
+				// CLI receipt identifies the session it actually created.
+				ref, _ = m["session_id"].(string)
+			}
+			state := NewGrokState(s.Store, s.grok.Profile)
+			if err := state.markManaged(rec.CreatedAt, ref, entry.TS); err != nil {
+				// The command already succeeded. Never invite a duplicate send.
+				assistantLog.Warn("grok_routine_enrollment_failed", "error", err)
+				m["notification_warning"] = "Could not enable Grok Routine notifications. Do not repeat the action."
+			}
+		}
 		if tool.Name == ToolWhoami {
 			var names []string
 			for _, t := range s.grok.tools(rec) {
