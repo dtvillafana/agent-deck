@@ -2017,7 +2017,7 @@ func (h *Home) renderHelpBarMinimal() string {
 					contextKeys += " " + freshRendered
 				}
 			}
-			if item.Session != nil && h.sessionCanFork(item.Session) {
+			if h.showForkHint(item) {
 				forkRendered := renderKeys(forkKey)
 				if forkRendered != "" {
 					contextKeys += " " + forkRendered
@@ -2126,7 +2126,7 @@ func (h *Home) renderHelpBarCompact() string {
 			if item.Session != nil && h.sessionCanRestartFresh(item.Session) && restartFreshKey != "" {
 				contextHints = append(contextHints, h.helpKeyShort(restartFreshKey, "Fresh"))
 			}
-			if item.Session != nil && h.sessionCanFork(item.Session) {
+			if h.showForkHint(item) {
 				if key := h.actionKey(hotkeyQuickFork); key != "" {
 					contextHints = append(contextHints, h.helpKeyShort(key, "Fork"))
 				}
@@ -2347,7 +2347,7 @@ func (h *Home) renderHelpBarFull() string {
 				primaryHints = append(primaryHints, h.helpKey(restartFreshKey, "Restart Fresh"))
 			}
 			// Only show fork hints when the selected tool supports Agent Deck forking.
-			if item.Session != nil && h.sessionCanFork(item.Session) {
+			if h.showForkHint(item) {
 				if forkKeys != "" {
 					primaryHints = append(primaryHints, h.helpKey(forkKeys, "Fork"))
 				}
@@ -2805,9 +2805,22 @@ func (h *Home) curatedContextHints(item session.Item) []footerHint {
 			break
 		}
 		add("⏎", "attach")
+		if h.showForkHint(item) {
+			add(h.actionKey(hotkeyQuickFork), "fork")
+			add(h.actionKey(hotkeyForkWithOptions), "fork with options")
+		}
 	}
 
 	return hints
+}
+
+// Remote rows do not carry every tool's resume ID. The host performs the
+// authoritative eligibility check when it receives the fork.
+func (h *Home) showForkHint(item session.Item) bool {
+	if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
+		return !remoteSessionIsQueued(item.RemoteSession) && session.SupportsNativeFork(item.RemoteSession.Tool)
+	}
+	return item.Session != nil && h.sessionCanFork(item.Session)
 }
 
 // sessionIsDead reports whether a session is stopped or errored — the states

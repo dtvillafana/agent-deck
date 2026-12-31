@@ -4494,7 +4494,11 @@ Usage: agent-deck session fork <id|title> [options]
 Fork a Claude, OpenCode, Pi, Codex, Oh My Pi, or Antigravity session with conversation context.
 
 Options:
+  -auto-mode
+    	Override Claude auto mode
   -b	Create new branch/bookmark (use with --worktree)
+  -chrome
+    	Override Claude Chrome mode
   -g string
     	Group for forked session (short)
   -group string
@@ -4503,6 +4507,12 @@ Options:
     	Output as JSON
   -new-branch
     	Create new branch/bookmark
+  -no-branch-prefix
+    	Use the worktree branch as entered, without adding the configured prefix
+  -parent string
+    	Active conductor ID to put the fork under
+  -preview
+    	Show fork dialog defaults and choices as JSON without creating a fork
   -q	Minimal output (short)
   -quiet
     	Minimal output
@@ -4510,8 +4520,14 @@ Options:
     	Run forked session in Docker sandbox
   -sandbox-image string
     	Docker image for sandbox (overrides config default)
+  -skip-permissions
+    	Override Claude skip permissions
+  -source-id string
+    	Require this exact source session ID instead of a positional selector
   -t string
     	Title for forked session (short)
+  -teammate-mode
+    	Override Claude teammate mode
   -title string
     	Title for forked session
   -w string
