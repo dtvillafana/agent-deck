@@ -2,6 +2,8 @@ package ui
 
 import (
 	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -153,21 +155,105 @@ func TestRemoteFork_ForkedMsgErrorClearsGuard(t *testing.T) {
 	}
 }
 
-// TestRemoteFork_ShiftFExplainsInsteadOfDialog guards the other fork key: F
-// (fork dialog) on a remote row must not open the local-git-backed dialog and
-// must point at f instead.
-func TestRemoteFork_ShiftFExplainsInsteadOfDialog(t *testing.T) {
+func TestRemoteFork_ShiftFUsesRemoteOptionsAndOriginalSource(t *testing.T) {
 	home := armHomeWithOneRemoteSessionForFork(t)
+	calls, _ := installFakeSSHForRemoteSendTest(t, "lab", `#!/bin/sh
+echo "$*" >> "$FAKE_SSH_CALLS"
+case "$*" in
+  *--preview*) echo '{"id":"remote-id-xyz","title":"remote session","group":"work","worktree_capable":true,"worktree":true,"branch":"exp/task","branches":["exp/task-two"],"sandbox":true,"chrome":true,"conductors":[{"id":"lead","title":"Lead"}],"parent":"lead"}' ;;
+  *) echo '{"new_id":"child-1"}' ;;
+esac
+`)
+	home.insertModeRemoteName, home.insertModeRemoteID = "lab", "remote-id-xyz"
+	_, load := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	if load == nil || !home.forkDialog.IsVisible() {
+		t.Fatalf("expected remote fork dialog to load: %v", home.err)
+	}
+	home.flatItems = nil // a fleet refresh must not retarget the fork
+	home.Update(load())
+	d := home.forkDialog
+	name, group, branch, wt := d.GetValuesWithWorktree()
+	if name != "remote session (fork)" || group != "work" || branch != "exp/task" || !wt ||
+		!d.IsSandboxEnabled() || !d.GetOptions().UseChrome || d.GetParentSessionID() != "lead" {
+		t.Fatalf("remote defaults missing: %v\n%s", home.err, d.View())
+	}
+	d.setFocus(forkFocusBranch)
+	home.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyCtrlF})
+	if !d.IsBranchPickerOpen() {
+		t.Fatal("missing remote branch picker")
+	}
+	home.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyEnter})
+	d.nameInput.SetValue("my fork")
+	d.groupInput.SetValue("team/demo")
+	d.ToggleWithState()
+	d.ToggleWithStateAndGitignored()
+	_, submit := home.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if submit == nil || d.IsVisible() {
+		t.Fatalf("submit failed: %v / %s", home.err, d.validationErr)
+	}
+	result := submit().(remoteSessionForkedMsg)
+	if result.err != nil || result.newID != "child-1" || result.sessionID != "remote-id-xyz" || len(home.instances) != 0 {
+		t.Fatalf("wrong fork result: %+v", result)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"--source-id=remote-id-xyz", "--title=my fork", "--group=team/demo", "--worktree=exp/task-two",
+		"--new-branch", "--no-branch-prefix", "--with-state-and-gitignored", "--sandbox", "--parent=lead",
+		"--chrome=true", "--skip-permissions=false", "--auto-mode=false", "--teammate-mode=false",
+	} {
+		if !strings.Contains(string(data), part) {
+			t.Errorf("missing %q in %s", part, data)
+		}
+	}
+}
 
-	_, cmd := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
-	if cmd != nil {
-		t.Fatal("F on a remote session returned a cmd")
+func TestRemoteFork_CancelDuringLoadIgnoresLateReply(t *testing.T) {
+	home := armHomeWithOneRemoteSessionForFork(t)
+	installFakeSSHForRemoteSendTest(t, "lab", "#!/bin/sh\necho '{\"id\":\"remote-id-xyz\",\"title\":\"old\"}'\n")
+	key := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}}
+	_, load := home.handleMainKey(key)
+	if load == nil {
+		t.Fatal("no preview command")
 	}
-	if home.forkDialog.IsVisible() {
-		t.Fatal("F on a remote session opened the local fork dialog")
+	if _, cmd := home.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil {
+		t.Fatal("submitted before defaults arrived")
 	}
-	if home.err == nil {
-		t.Fatal("F on a remote session gave no hint")
+	home.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyEsc})
+	home.Update(load())
+	if home.forkDialog.IsVisible() || len(home.remoteForking) != 0 {
+		t.Fatal("late preview reopened canceled dialog or started a fork")
+	}
+	home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if _, cmd := home.handleMainKey(key); cmd != nil || home.err == nil {
+		t.Fatal("F allowed a duplicate fork")
+	}
+}
+
+func TestRemoteFork_RefusesBadPreviewWithoutForking(t *testing.T) {
+	for _, reply := range []string{
+		`{"id":"different"}`,
+		`{"id":"remote-id-xyz","conductors":[{"id":"a\u001bb"}]}`,
+		`flag provided but not defined: -preview`,
+	} {
+		home := armHomeWithOneRemoteSessionForFork(t)
+		calls, _ := installFakeSSHForRemoteSendTest(t, "lab", `#!/bin/sh
+echo "$*" >> "$FAKE_SSH_CALLS"
+printf '%s\n' "$FAKE_PREVIEW"
+`)
+		t.Setenv("FAKE_PREVIEW", reply)
+		_, load := home.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+		if load == nil {
+			t.Fatal("no preview command")
+		}
+		home.Update(load())
+		data, err := os.ReadFile(calls)
+		if err != nil || strings.Count(string(data), "\n") != 1 || !strings.Contains(string(data), "--preview") ||
+			home.forkDialog.IsVisible() || home.err == nil || len(home.remoteForking) != 0 {
+			t.Fatalf("bad preview %q: %s / %v / %v", reply, data, err, home.err)
+		}
 	}
 }
 

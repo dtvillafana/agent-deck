@@ -4154,6 +4154,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return h, h.fetchRemoteSessions
 
+	case remoteForkPreviewMsg:
+		h.applyRemoteForkPreview(msg)
+		return h, nil
 	case remoteSessionForkedMsg:
 		delete(h.remoteForking, remoteRestartAnimationID(msg.remoteName, msg.sessionID))
 		delete(h.forkingSessions, remoteRestartAnimationID(msg.remoteName, msg.sessionID))
@@ -6684,21 +6687,7 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				h.setError(forkNotPossible(item.Session))
 			} else if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
-				// Remote session: fork it on the remote itself through its own
-				// `session fork`. The remote decides title, group and whether
-				// the tool is forkable; the row appears on the next fetch.
-				// The in-flight guard lives in remoteForking (mirrors
-				// remoteRestarting): forkingSessions is an animation map whose
-				// expired entries are dropped by cleanupExpiredAnimations, and
-				// remote keys are never in instanceByID, so it cannot be the guard.
-				forkID := remoteRestartAnimationID(item.RemoteName, item.RemoteSession.ID)
-				if _, forking := h.remoteForking[forkID]; forking {
-					h.setError(fmt.Errorf("remote session is forking, please wait..."))
-					return h, nil
-				}
-				h.remoteForking[forkID] = struct{}{}
-				h.forkingSessions[forkID] = time.Now()
-				return h, h.forkRemoteSession(item.RemoteName, item.RemoteSession.ID, item.RemoteSession.Title)
+				return h, h.forkRemoteSession(item.RemoteName, item.RemoteSession.ID, item.RemoteSession.Title, nil)
 			} else {
 				h.explainKeyNeedsSession("fork")
 			}
@@ -6725,9 +6714,7 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				h.setError(forkNotPossible(item.Session))
 			} else if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
-				// The fork dialog inspects local git state for its worktree
-				// and branch fields, which does not apply to a remote checkout.
-				h.setError(fmt.Errorf("fork dialog is not available for remote sessions; press f to fork on %s", item.RemoteName))
+				return h, h.openRemoteFork(item.RemoteName, item.RemoteSession.ID)
 			} else {
 				h.explainKeyNeedsSession("fork")
 			}
@@ -8183,6 +8170,9 @@ func (h *Home) scheduleClearAndHeartbeat(inst *session.Instance, instances []*se
 
 // handleForkDialogKey handles keyboard input for the fork dialog
 func (h *Home) handleForkDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if target := h.forkDialog.remote; target != nil && target.loading && msg.String() != "esc" {
+		return h, nil
+	}
 	if h.forkDialog.IsBranchPickerOpen() {
 		var cmd tea.Cmd
 		h.forkDialog, cmd = h.forkDialog.Update(msg)
@@ -8201,6 +8191,18 @@ func (h *Home) handleForkDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		title, groupPath, branchName, worktreeEnabled := h.forkDialog.GetValuesWithWorktree()
 		opts := h.forkDialog.GetOptions()
 		h.clearError() // Clear any previous error
+
+		if target := h.forkDialog.remote; target != nil {
+			options := session.RemoteForkOptions{
+				Title: title, Group: groupPath, Parent: h.forkDialog.GetParentSessionID(),
+				Worktree: worktreeEnabled, Branch: branchName,
+				WithState: h.forkDialog.IsWithStateEnabled(), WithIgnored: h.forkDialog.IsWithStateAndGitignoredEnabled(),
+				Sandbox: h.forkDialog.IsSandboxEnabled(), SkipPermissions: opts.SkipPermissions,
+				AutoMode: opts.AutoMode, Chrome: opts.UseChrome, TeammateMode: opts.UseTeammateMode,
+			}
+			h.forkDialog.Hide()
+			return h, h.forkRemoteSession(target.name, target.id, target.title, &options)
+		}
 
 		// Find the currently selected session
 		if h.cursor < len(h.flatItems) {

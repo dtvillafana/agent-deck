@@ -832,8 +832,7 @@ func (h *Home) renameRemoteSession(remoteName, sessionID, oldTitle, newTitle str
 	}
 }
 
-// remoteSessionForkedMsg reports the outcome of an SSH-routed quick fork (f
-// key on a remote session row). newID is the session the remote created.
+// remoteSessionForkedMsg reports the outcome of an SSH-routed fork.
 type remoteSessionForkedMsg struct {
 	remoteName string
 	sessionID  string
@@ -970,29 +969,28 @@ func (h *Home) setRemoteSessionArchived(remoteName, sessionID, title string, arc
 	}
 }
 
-// forkRemoteSession forks a remote session through the remote's own
-// `session fork` (mirrors restartRemoteSession). Title, group and tool
-// eligibility are decided on the server; the fleet list is refreshed when
-// the remote confirms via remoteSessionForkedMsg so the new row appears.
-func (h *Home) forkRemoteSession(remoteName, sessionID, title string) tea.Cmd {
+// Both fork keys share the guard: animation cleanup can drop a remote
+// entry long before the command completes.
+func (h *Home) forkRemoteSession(remoteName, sessionID, title string, opts *session.RemoteForkOptions) tea.Cmd {
+	forkID := remoteRestartAnimationID(remoteName, sessionID)
+	if _, forking := h.remoteForking[forkID]; forking {
+		h.setError(fmt.Errorf("remote session is forking, please wait..."))
+		return nil
+	}
+	h.remoteForking[forkID] = struct{}{}
+	h.forkingSessions[forkID] = time.Now()
 	h.markRemoteAction(remoteName, "fork", sessionID)
 	h.setRemotePending(sessionID, "forking…")
 	return func() tea.Msg {
 		result := remoteSessionForkedMsg{remoteName: remoteName, sessionID: sessionID, title: title}
-		config, err := session.LoadUserConfig()
-		if err != nil || config == nil || config.Remotes == nil {
-			result.err = fmt.Errorf("failed to load remote config")
-			return result
+		runner, err := remoteRunnerFor(remoteName)
+		if err != nil {
+			result.err = err
+		} else if opts != nil {
+			result.newID, result.err = runner.ForkSessionWithOptions(context.Background(), sessionID, *opts)
+		} else {
+			result.newID, result.err = runner.ForkSession(context.Background(), sessionID)
 		}
-		rc, ok := config.Remotes[remoteName]
-		if !ok {
-			result.err = fmt.Errorf("remote '%s' not found", remoteName)
-			return result
-		}
-		runner := session.NewSSHRunner(remoteName, rc)
-		ctx, cancel := context.WithTimeout(context.Background(), rc.GetCommandTimeout())
-		defer cancel()
-		result.newID, result.err = runner.ForkSession(ctx, sessionID)
 		return result
 	}
 }

@@ -3476,7 +3476,10 @@ func (r *SSHRunner) UnarchiveSession(ctx context.Context, sessionID string) erro
 // result matches what `agent-deck remote <name> session fork <id>` produces;
 // the server also decides whether the tool is forkable and starts the fork.
 func (r *SSHRunner) ForkSession(ctx context.Context, sessionID string) (string, error) {
-	output, err := r.Run(ctx, "session", "fork", "--json", sessionID)
+	return parseRemoteFork(r.Run(ctx, "session", "fork", "--json", sessionID))
+}
+
+func parseRemoteFork(output []byte, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}

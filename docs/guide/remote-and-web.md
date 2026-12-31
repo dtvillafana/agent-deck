@@ -50,6 +50,12 @@ Remote polling runs in the background. A failed poll shows its reason (`auth fai
 
 Remote configuration is stored under `[remotes]` in `$XDG_CONFIG_HOME/agent-deck/config.toml` (default `~/.config/agent-deck/config.toml`). `remote list`, `remote sessions` and `remote drain` support `--json` output for scripting. See the [Remote Commands reference](../../skills/agent-deck/references/cli-reference.md#remote-commands) for flags, security behavior, and examples.
 
+### Fork a remote session
+
+Select a session on the attached remote and press `Shift+F`. The dialog names the host and loads its fork defaults, active conductors and branch choices. Edit the title and group, choose a conductor, or toggle a worktree (`w` on Group), carry uncommitted changes, include ignored files, and select Docker isolation or Claude launch options. `Ctrl+F` on Branch searches the remote Git branches. `Enter` creates the fork on that host; `Esc` cancels, including while options load.
+
+The remote needs a build that supports `session fork --preview`. On older hosts, `f` still runs the remote's plain `session fork`. Canceling or failing to load options never starts a quick fork.
+
 ### Send a message
 
 On a remote session row, `o` and `Q` open the same main-menu message composer as on a local row and deliver through the shared remote chat SSH transport (`o` uses `session send --no-wait --json`; `Q` uses `session send --queue --json --idempotency-key=...`, returning at once while keeping the queued message on the remote host). Both probe the remote's `session send --help` for required flags, pass `--message-sha256` with the message on stdin, enforce a 1 MiB local size cap and a two-minute local timeout, and share the remote chat status handling (`sent`, `pending`, `refused`, `unknown`). On timeout the footer names the remote and states that the message may or may not have arrived; it never sends twice on its own. The configured remote profile selects the remote's registry, and no local config or account data crosses the connection. Offline, stopped, and queued remote rows refuse the composer locally, matching attach.

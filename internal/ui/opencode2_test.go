@@ -184,10 +184,11 @@ func TestOpenCode2SettingsAndRemotePicker(t *testing.T) {
 	}
 }
 
-// Remote OpenCode rows fork on their own host: F must not open the local fork
-// dialog, which inspects local git state. The notice points at f, which routes
-// the fork over SSH (internal/ui/remote_fork_test.go).
-func TestOpenCode2ForkDialogRemoteSessionNotApplicable(t *testing.T) {
+// A matching local checkout must not enable worktrees for a non-repo on lab.
+func TestOpenCode2ForkDialogRemoteSessionUsesRemoteRepo(t *testing.T) {
+	installFakeSSHForRemoteSendTest(t, "lab", `#!/bin/sh
+echo '{"id":"remote-oc2","title":"remote opencode2","worktree_capable":false}'
+`)
 	h := NewHome()
 	h.width, h.height = 120, 40
 	h.flatItems = []session.Item{{
@@ -197,13 +198,16 @@ func TestOpenCode2ForkDialogRemoteSessionNotApplicable(t *testing.T) {
 			ID:    "remote-oc2",
 			Title: "remote opencode2",
 			Tool:  "opencode2",
+			Path:  ".",
 		},
 	}}
-	h.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
-	if h.forkDialog.IsVisible() {
-		t.Fatal("remote OpenCode 2 row opened the local fork dialog")
+	_, load := h.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	if load == nil {
+		t.Fatalf("missing remote fork preview: %v", h.err)
 	}
-	if h.err == nil || !strings.Contains(h.err.Error(), "not available for remote sessions") {
-		t.Fatalf("expected the remote fork notice, got %v", h.err)
+	h.Update(load())
+	if view := stripAnsi(h.forkDialog.View()); !strings.Contains(view, "Fork Session on lab") ||
+		!strings.Contains(view, "remote opencode2 (fork)") || strings.Contains(view, "Create in worktree") {
+		t.Fatalf("wrong remote fork choices: %s", view)
 	}
 }

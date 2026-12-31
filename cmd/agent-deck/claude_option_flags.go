@@ -59,6 +59,12 @@ func applyCLIClaudeOptionFlags(inst *session.Instance, f *claudeOptionFlags) err
 	} else if cliFlagWasSet(f.fs, "continue") {
 		opts.SessionMode = "new"
 	}
+	f.applyLaunchFlags(opts)
+	return inst.SetClaudeOptions(opts)
+}
+
+// The fork dialog shares the launch toggles but has no session mode.
+func (f *claudeOptionFlags) applyLaunchFlags(opts *session.ClaudeOptions) {
 	if *f.skipPermissions || cliFlagWasSet(f.fs, "skip-permissions") {
 		opts.SkipPermissions = *f.skipPermissions
 	}
@@ -71,7 +77,6 @@ func applyCLIClaudeOptionFlags(inst *session.Instance, f *claudeOptionFlags) err
 	if *f.teammateMode || cliFlagWasSet(f.fs, "teammate-mode") {
 		opts.UseTeammateMode = *f.teammateMode
 	}
-	return inst.SetClaudeOptions(opts)
 }
 
 // addClaudeOptionsJSON echoes the persisted Claude options next to the model

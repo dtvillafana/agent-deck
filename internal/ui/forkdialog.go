@@ -34,6 +34,7 @@ const (
 // ForkDialog handles the fork session dialog
 type ForkDialog struct {
 	visible       bool
+	remote        *remoteForkTarget
 	nameInput     textinput.Model
 	groupInput    textinput.Model
 	optionsPanel  *ClaudeOptionsPanel
@@ -189,9 +190,37 @@ func (d *ForkDialog) Show(originalName, projectPath, groupPath string, conductor
 }
 
 func (d *ForkDialog) ShowWithParentSandboxed(originalName, projectPath, groupPath string, conductors []*session.Instance, suggestedParentID string, parentSandboxed bool) {
+	d.remote = nil
+	d.resetFields(originalName, groupPath)
+	d.projectPath = projectPath
+	// Only a local dialog can probe a path on this machine.
+	d.worktreeCapable = git.IsGitRepoOrBareProjectRoot(projectPath) || jujutsu.IsJJRepo(projectPath)
+	d.conductorSessions = conductors
+	d.conductorLabels = captureConductorLabels(conductors, true)
+	for i, c := range conductors {
+		if c.ID == suggestedParentID {
+			d.conductorCursor = i + 1
+			break
+		}
+	}
+	config, _ := session.LoadUserConfig()
+	forkSettings := session.ForkSettings{}
+	if config != nil {
+		forkSettings = config.Fork
+		d.optionsPanel.SetDefaults(config)
+		plan := config.Fork.Resolve(parentSandboxed)
+		d.worktreeEnabled = d.worktreeCapable && plan.Worktree
+		d.withStateEnabled = d.worktreeEnabled && plan.WithState
+		d.withStateAndGitignored = d.withStateEnabled && plan.WithIgnored
+		d.sandboxEnabled = plan.Sandbox
+	}
+	d.branchInput.SetValue(forkSettings.GetBranchPrefix() + git.SanitizeBranchName(strings.ToLower(originalName)))
+}
+
+func (d *ForkDialog) resetFields(originalName, groupPath string) {
 	d.visible = true
 	d.validationErr = ""
-	d.projectPath = projectPath
+	d.projectPath = ""
 	d.nameInput.SetValue(originalName + " (fork)")
 	d.groupInput.SetValue(groupPath)
 	d.focusIndex = 0
@@ -202,55 +231,21 @@ func (d *ForkDialog) ShowWithParentSandboxed(originalName, projectPath, groupPat
 		d.branchPicker.Hide()
 	}
 	d.optionsPanel.Blur()
-	config, _ := session.LoadUserConfig()
-	forkSettings := session.ForkSettings{}
-	if config != nil {
-		forkSettings = config.Fork
-	}
-
-	// Reset worktree fields from global config defaults.
+	d.worktreeCapable = false
 	d.worktreeEnabled = false
 	d.worktreeToggled = false
 	d.withStateEnabled = false
 	d.withStateAndGitignored = false
 	d.sandboxEnabled = false
-	// jj repos are worktree- and (since #1305) state-capable too. Detect jj
-	// explicitly rather than relying on git's findNestedBareRepo coincidentally
-	// finding .jj/repo/store/git, so a native-backend jj repo (no nested git
-	// store) still presents the worktree + with-state options.
-	d.worktreeCapable = git.IsGitRepoOrBareProjectRoot(projectPath) || jujutsu.IsJJRepo(projectPath)
-
-	// Conductor parent selector
-	d.conductorSessions = conductors
-	d.conductorLabels = captureConductorLabels(conductors, true)
+	d.conductorSessions = nil
+	d.conductorLabels = nil
 	d.conductorCursor = 0
-	for i, c := range conductors {
-		if c.ID == suggestedParentID {
-			d.conductorCursor = i + 1
-			break
-		}
-	}
-
-	// Auto-suggest branch name based on fork title. Use the git sanitizer (same
-	// as quick fork's quickForkInputs) so titles with ':' '?' etc. don't produce
-	// an invalid branch like "fork/fix:-bug".
-	d.branchInput.SetValue(forkSettings.GetBranchPrefix() + git.SanitizeBranchName(strings.ToLower(originalName)))
-
-	// Initialize options + structural toggles from [fork] defaults so the dialog
-	// opens "comprehensive, tweak down" — matching quick fork (f).
-	if config != nil {
-		d.optionsPanel.SetDefaults(config)
-		plan := config.Fork.Resolve(parentSandboxed)
-		d.worktreeEnabled = d.worktreeCapable && plan.Worktree
-		d.withStateEnabled = d.worktreeEnabled && plan.WithState
-		d.withStateAndGitignored = d.withStateEnabled && plan.WithIgnored
-		d.sandboxEnabled = plan.Sandbox
-	}
 }
 
 // Hide hides the dialog
 func (d *ForkDialog) Hide() {
 	d.visible = false
+	d.remote = nil
 	d.nameInput.Blur()
 	d.groupInput.Blur()
 	d.branchInput.Blur()
@@ -503,7 +498,13 @@ func (d *ForkDialog) Update(msg tea.Msg) (*ForkDialog, tea.Cmd) {
 					d.branchPicker = NewBranchPickerDialog()
 				}
 				d.branchPicker.SetSize(d.width, d.height)
-				if err := d.branchPicker.Show(d.projectPath, d.branchInput.Value()); err != nil {
+				var err error
+				if d.remote != nil {
+					err = d.branchPicker.showBranches(d.remote.branches, d.branchInput.Value())
+				} else {
+					err = d.branchPicker.Show(d.projectPath, d.branchInput.Value())
+				}
+				if err != nil {
 					d.SetError(err.Error())
 				} else {
 					d.ClearError()
@@ -610,6 +611,13 @@ func (d *ForkDialog) View() string {
 		return ""
 	}
 
+	title := "Fork Session"
+	if d.remote != nil {
+		title += " on " + d.remote.name
+		if d.remote.loading {
+			return centerInScreen("Loading fork options on "+d.remote.name+"…  Esc cancel", d.width, d.height)
+		}
+	}
 	titleStyle := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(ColorCyan)
@@ -682,7 +690,10 @@ func (d *ForkDialog) View() string {
 			conductorSection += itemStyle.Render("    None") + "\n"
 		}
 		for i, cl := range conductorLabelsFor(d.conductorSessions, &d.conductorLabels) {
-			label := termtext.CleanField(cl.name) + " (" + termtext.CleanField(shortPath(cl.path)) + ")"
+			label := termtext.CleanField(cl.name)
+			if cl.path != "" {
+				label += " (" + termtext.CleanField(shortPath(cl.path)) + ")"
+			}
 			if d.conductorCursor == i+1 {
 				conductorSection += selectedStyle.Render("  ▶ "+label) + "\n"
 			} else {
@@ -800,7 +811,7 @@ func (d *ForkDialog) View() string {
 	// title + "\n\n" + form + "\n" + hints.
 	body := strings.Split(beforeOptions+optionsView+errLine, "\n")
 	dialog := renderFittedDialog(boxStyle, centeredDialogHeight(d.height), dialogSections{
-		head:  []string{titleStyle.Render("Fork Session"), ""},
+		head:  []string{titleStyle.Render(title), ""},
 		body:  body,
 		focus: d.focusedRow(body, strings.Count(beforeOptions, "\n")),
 		foot:  []string{lipgloss.NewStyle().Foreground(ColorComment).Render(helpText)},

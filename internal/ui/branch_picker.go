@@ -73,7 +73,13 @@ func (d *BranchPickerDialog) Show(projectPath, query string) error {
 	if err != nil {
 		return err
 	}
+	return d.showBranches(branches, query)
+}
 
+func (d *BranchPickerDialog) showBranches(branches []string, query string) error {
+	if len(branches) == 0 {
+		return errors.New("no branches found in repository")
+	}
 	d.visible = true
 	d.allBranches = branches
 	d.cursor = 0

@@ -343,9 +343,14 @@ While attached or embedded, the opt-in `[hotkeys].switch_harness` chord (unbound
 
 ### Fork Dialog (`F`)
 
+Works on local and attached remote session rows. A remote needs `session fork --preview`; its profile supplies the defaults, conductor list and Git branches. `f` remains the plain remote quick fork.
+
 **Fields:**
 - Session title (pre-filled)
 - Group (auto-selected)
+- Conductor, when available
+- Worktree or workspace (`w` on Group), branch (`Ctrl+F` searches Git branches), carry parent state and include ignored files
+- Docker sandbox (`s` on Group) and Claude launch options
 
 **Controls:** `Enter` fork | `Esc` cancel
 

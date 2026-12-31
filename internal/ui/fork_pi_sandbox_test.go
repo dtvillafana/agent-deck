@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // The TUI fork (Shift+F, f) sets Sandbox on the forked instance in completeFork,
@@ -108,10 +109,28 @@ func TestCompleteFork_AFailedPiRebuildRollsTheWorktreeBack(t *testing.T) {
 }
 
 func TestCompleteFork_SandboxedPiFork_RemoteSession(t *testing.T) {
-	t.Skip("RemoteSession does not use the local TUI fork path: f on a remote row runs the remote's own " +
-		"`session fork --json <id>` (SSHRunner.ForkSession), which takes no sandbox option, and F on a remote row " +
-		"opens no fork dialog (TestRemoteFork_ShiftFExplainsInsteadOfDialog). The remote host's agent-deck builds and " +
-		"records that launch, covered there by TestSessionFork_SandboxedPiForkNeverExportsTheSocket's CLI path.")
+	// The host builds the Pi launch (TestSessionFork_SandboxedPiForkNeverExportsTheSocket).
+	h := armHomeWithOneRemoteSessionForFork(t)
+	h.flatItems[0].RemoteSession.Tool = "pi"
+	installFakeSSHForRemoteSendTest(t, "lab", `#!/bin/sh
+case "$*" in
+  *--preview*) echo '{"id":"remote-id-xyz","title":"pi"}' ;;
+  *--worktree*) exit 1 ;;
+  *--sandbox*) echo '{"new_id":"pi-child"}' ;;
+  *) exit 1 ;;
+esac
+`)
+	_, load := h.handleMainKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	if load == nil {
+		t.Fatal("missing remote Pi preview")
+	}
+	h.Update(load())
+	h.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyTab})
+	h.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	_, fork := h.handleForkDialogKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if fork == nil || fork().(remoteSessionForkedMsg).newID != "pi-child" {
+		t.Fatal("remote Pi fork did not request a sandbox")
+	}
 }
 
 // An Antigravity fork resumes a conversation on the parent's host; a Docker

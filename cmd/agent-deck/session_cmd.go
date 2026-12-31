@@ -302,6 +302,16 @@ var sessionForkBeforeStartHook func(parent *session.Instance, forked *session.In
 // handleSessionFork forks a supported tool session
 func handleSessionFork(profile string, args []string) {
 	fs := flag.NewFlagSet("session fork", flag.ContinueOnError)
+	preview := fs.Bool("preview", false, "Show fork dialog defaults and choices as JSON without creating a fork")
+	sourceID := fs.String("source-id", "", "Require this exact source session ID instead of a positional selector")
+	parentID := fs.String("parent", "", "Active conductor ID to put the fork under")
+	launch := claudeOptionFlags{
+		fs:              fs,
+		skipPermissions: fs.Bool("skip-permissions", false, "Override Claude skip permissions"),
+		autoMode:        fs.Bool("auto-mode", false, "Override Claude auto mode"),
+		chrome:          fs.Bool("chrome", false, "Override Claude Chrome mode"),
+		teammateMode:    fs.Bool("teammate-mode", false, "Override Claude teammate mode"),
+	}
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
@@ -311,6 +321,7 @@ func handleSessionFork(profile string, args []string) {
 	groupShort := fs.String("g", "", "Group for forked session (short)")
 	worktreeBranch := fs.String("w", "", "Create fork in a worktree/workspace for branch (git or jj)")
 	worktreeBranchLong := fs.String("worktree", "", "Create fork in a worktree/workspace for branch (git or jj)")
+	noBranchPrefix := fs.Bool("no-branch-prefix", false, "Use the worktree branch as entered, without adding the configured prefix")
 	newBranch := fs.Bool("b", false, "Create new branch/bookmark (use with --worktree)")
 	newBranchLong := fs.Bool("new-branch", false, "Create new branch/bookmark")
 	withState := fs.Bool("with-state", false, "Carry parent's uncommitted working state into the new worktree/workspace (git or jj; #1029/#1305, requires -w)")
@@ -342,7 +353,7 @@ func handleSessionFork(profile string, args []string) {
 
 	identifier := fs.Arg(0)
 	quietMode := *quiet || *quietShort
-	out := NewCLIOutput(*jsonOutput, quietMode)
+	out := NewCLIOutput(*jsonOutput || *preview, quietMode)
 
 	// Merge short and long flags
 	forkTitle := mergeFlags(*title, *titleShort)
@@ -355,8 +366,21 @@ func handleSessionFork(profile string, args []string) {
 		exitCLI(1)
 	}
 
-	// Resolve session
-	inst, errMsg, errCode := ResolveSession(identifier, instances)
+	defer storage.Close()
+	// A remote dialog must never fall back to a matching title or prefix
+	// if its source disappeared between preview and submit.
+	var inst *session.Instance
+	var errMsg, errCode string
+	if *sourceID != "" {
+		if fs.NArg() != 0 {
+			out.Error("--source-id cannot be combined with a session selector", ErrCodeInvalidOperation)
+			exitCLI(1)
+		}
+		inst = findInstanceByID(instances, *sourceID)
+		errMsg, errCode = "source session no longer exists", ErrCodeNotFound
+	} else {
+		inst, errMsg, errCode = ResolveSession(identifier, instances)
+	}
 	if inst == nil {
 		out.Error(errMsg, errCode)
 		if errCode == ErrCodeNotFound {
@@ -364,6 +388,17 @@ func handleSessionFork(profile string, args []string) {
 		}
 		exitCLI(1)
 		return // unreachable, satisfies staticcheck SA5011
+	}
+
+	var parent session.ForkParent
+	if *parentID != "" {
+		lead := findInstanceByID(instances, *parentID)
+		if !activeForkConductor(lead) {
+			out.Error("fork parent must be an active conductor in this profile", ErrCodeInvalidOperation)
+			exitCLI(1)
+			return
+		}
+		parent = session.ForkParent{SessionID: lead.ID, ProjectPath: lead.ProjectPath}
 	}
 
 	// -g means what it means for add and launch: a unique group name resolves
@@ -395,6 +430,10 @@ func handleSessionFork(profile string, args []string) {
 			ErrCodeInvalidOperation,
 		)
 		exitCLI(1)
+	}
+	if *preview {
+		out.Success("", forkPreview(inst, instances))
+		return
 	}
 
 	// Try to capture Claude session ID from tmux if missing (handles pre-fix sessions).
@@ -459,8 +498,20 @@ func handleSessionFork(profile string, args []string) {
 
 	// Handle worktree creation
 	var opts *session.ClaudeOptions
+	// A checked and an explicitly unchecked box both override remote
+	// defaults. Leave ordinary CLI forks' option inheritance untouched.
+	if isClaudeFork && cliFlagWasSet(fs, "skip-permissions", "auto-mode", "chrome", "teammate-mode") {
+		cfg, _ := session.LoadUserConfig()
+		opts = session.NewClaudeOptions(cfg)
+		launch.applyLaunchFlags(opts)
+	}
 	var worktreeType string
 	if wtBranch != "" {
+		// Keep setup script output out of the SSH caller's JSON response.
+		setupOutput := os.Stdout
+		if *jsonOutput {
+			setupOutput = os.Stderr
+		}
 		backend, err := detectAndCreateBackend(inst.ProjectPath)
 		if err != nil {
 			out.Error(fmt.Sprintf("%v", err), ErrCodeInvalidOperation)
@@ -487,7 +538,9 @@ func handleSessionFork(profile string, args []string) {
 			out.Error(fmt.Sprintf("invalid directory-local config: %v", err), ErrCodeInvalidOperation)
 			exitCLI(1)
 		}
-		wtBranch = wtSettings.ApplyBranchPrefix(wtBranch)
+		if !*noBranchPrefix {
+			wtBranch = wtSettings.ApplyBranchPrefix(wtBranch)
+		}
 		// The branch reaches git (and jj) as a bare positional and is stored
 		// as the fork's worktree branch, which finish later merges and
 		// deletes; refuse one git would read as an option, even when it
@@ -640,7 +693,7 @@ func handleSessionFork(profile string, args []string) {
 				if inclErr := git.ProcessWorktreeInclude(repoRoot, worktreePath, os.Stderr); inclErr != nil {
 					fmt.Fprintf(os.Stderr, "worktreeinclude: %v\n", inclErr)
 				}
-				setupErr = git.RunWorktreeSetupAfterCreate(repoRoot, worktreePath, os.Stdout, os.Stderr, session.GetWorktreeSettings().SetupTimeout())
+				setupErr = git.RunWorktreeSetupAfterCreate(repoRoot, worktreePath, setupOutput, os.Stderr, session.GetWorktreeSettings().SetupTimeout())
 			} else if wantState {
 				// jujutsu with-state (#1305): anchor the new workspace at the
 				// parent's committed point (@-) and materialize its working copy.
@@ -679,7 +732,7 @@ func handleSessionFork(profile string, args []string) {
 					repoRoot, worktreePath, wtBranch,
 					git.WorktreeStateOptions{},
 					wtSettings.CreateOptions(inst.ProjectPath),
-					os.Stdout, os.Stderr, session.GetWorktreeSettings().SetupTimeout())
+					setupOutput, os.Stderr, session.GetWorktreeSettings().SetupTimeout())
 				if cwErr != nil {
 					out.Error(fmt.Sprintf("worktree creation failed: %v", cwErr), ErrCodeInvalidOperation)
 					exitCLI(1)
@@ -697,8 +750,10 @@ func handleSessionFork(profile string, args []string) {
 			}
 		}
 
-		userConfig, _ := session.LoadUserConfig()
-		opts = session.NewClaudeOptions(userConfig)
+		if opts == nil {
+			userConfig, _ := session.LoadUserConfig()
+			opts = session.NewClaudeOptions(userConfig)
+		}
 		opts.WorkDir = worktreePath
 		opts.WorktreePath = worktreePath
 		opts.WorktreeRepoRoot = repoRoot
@@ -713,7 +768,7 @@ func handleSessionFork(profile string, args []string) {
 
 	// Create the forked instance
 	var forkedInst *session.Instance
-	forkedInst, _, err = inst.CreateForkedInstanceForTool(forkTitle, forkGroup, opts)
+	forkedInst, _, err = inst.CreateForkedInstanceForToolUnder(forkTitle, forkGroup, opts, parent)
 	if err != nil {
 		out.Error(fmt.Sprintf("failed to create fork: %v", err), ErrCodeInvalidOperation)
 		exitCLI(1)
